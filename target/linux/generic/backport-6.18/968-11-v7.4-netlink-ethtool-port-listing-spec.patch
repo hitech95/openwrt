@@ -1,0 +1,209 @@
+From 01a556b3321eb39a078c1c4082c056ef8b64c76d Mon Sep 17 00:00:00 2001
+From: Maxime Chevallier <maxime.chevallier@bootlin.com>
+Date: Fri, 16 Oct 2026 15:31:03 +0200
+Subject: [PATCH] netlink: specs: Add ethernet port listing with ethtool
+
+Ethernet network interfaces may have more than one front-facing port.
+The phy_port infrastructure was introduced to keep track of
+these ports, and allow userspace to know about the presence and
+capability of these ports. Add a ethnl netlink message to report this
+information.
+
+Reviewed-by: Christophe Leroy (CS GROUP) <chleroy@kernel.org>
+Signed-off-by: Maxime Chevallier <maxime.chevallier@bootlin.com>
+Link: https://patch.msgid.link/20261016133107.54054-9-maxime.chevallier@bootlin.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ Documentation/netlink/specs/ethtool.yaml      | 51 +++++++++++++++++++
+ Documentation/networking/ethtool-netlink.rst  | 33 ++++++++++++
+ .../uapi/linux/ethtool_netlink_generated.h    | 21 ++++++++
+ 3 files changed, 105 insertions(+)
+
+--- a/Documentation/netlink/specs/ethtool.yaml
++++ b/Documentation/netlink/specs/ethtool.yaml
+@@ -210,6 +210,11 @@ definitions:
+       -
+         name: discard
+         value: 31
++  -
++    name: port-type
++    doc: type of physical connector
++    type: enum
++    entries: [mdi, sfp]
+ 
+ attribute-sets:
+   -
+@@ -1823,6 +1828,29 @@ attribute-sets:
+         type: uint
+         enum: pse-event
+         doc: List of events reported by the PSE controller
++  -
++    name: port
++    attr-cnt-name: --ethtool-a-port-cnt
++    attributes:
++      -
++        name: header
++        type: nest
++        nested-attributes: header
++      -
++        name: id
++        type: u32
++      -
++        name: supported-modes
++        type: nest
++        nested-attributes: bitset
++      -
++        name: supported-interfaces
++        type: nest
++        nested-attributes: bitset
++      -
++        name: type
++        type: u32
++        enum: port-type
+ 
+ operations:
+   enum-model: directional
+@@ -2756,6 +2784,31 @@ operations:
+         attributes:
+           - header
+           - context
++    -
++      name: port-get
++      doc: Get ports attached to an interface
++
++      attribute-set: port
++
++      do:
++        request:
++          value: 52  # 51 is MSE_GET in the upstream UAPI
++          attributes:
++            - header
++            - id
++        reply: &port-get-op-reply
++          value: 55  # 54 is MSE_GET_REPLY in the upstream UAPI
++          attributes:
++            - header
++            - id
++            - supported-modes
++            - supported-interfaces
++            - type
++      dump:
++        request:
++          attributes:
++            - header
++        reply: *port-get-op-reply
+ 
+ mcast-groups:
+   list:
+--- a/Documentation/networking/ethtool-netlink.rst
++++ b/Documentation/networking/ethtool-netlink.rst
+@@ -242,6 +242,7 @@ Userspace to kernel:
+   ``ETHTOOL_MSG_RSS_SET``               set RSS settings
+   ``ETHTOOL_MSG_RSS_CREATE_ACT``        create an additional RSS context
+   ``ETHTOOL_MSG_RSS_DELETE_ACT``        delete an additional RSS context
++  ``ETHTOOL_MSG_PORT_GET``              get port information
+   ===================================== =================================
+ 
+ Kernel to userspace:
+@@ -299,6 +300,7 @@ Kernel to userspace:
+   ``ETHTOOL_MSG_RSS_CREATE_ACT_REPLY``     create an additional RSS context
+   ``ETHTOOL_MSG_RSS_CREATE_NTF``           additional RSS context created
+   ``ETHTOOL_MSG_RSS_DELETE_NTF``           additional RSS context deleted
++  ``ETHTOOL_MSG_PORT_GET_REPLY``           port information
+   ======================================== =================================
+ 
+ ``GET`` requests are sent by userspace applications to retrieve device
+@@ -2458,6 +2460,36 @@ Kernel response contents:
+ 
+ For a description of each attribute, see ``TSCONFIG_GET``.
+ 
++PORT_GET
++========
++
++Retrieve information about the physical connection points of a network device,
++referred to as "ports". User needs to specify a PORT_ID for the DO operation,
++in which case the DO request returns information about that specific port.
++
++As there can be more than one port, the DUMP operation can be used to list the
++ports present on a given interface, by passing an interface index or name in
++the dump request.
++
++Request contents:
++
++  ===================================== ======  ===============================
++  ``ETHTOOL_A_PORT_HEADER``             nested  request header
++  ``ETHTOOL_A_PORT_ID``                 u32     port id
++  ===================================== ======  ===============================
++
++Kernel response contents:
++
++  ======================================= ======  =============================
++  ``ETHTOOL_A_PORT_HEADER``               nested  request header
++  ``ETHTOOL_A_PORT_ID``                   u32     the port's unique identifier,
++                                                  per netdevice.
++  ``ETHTOOL_A_PORT_SUPPORTED_MODES``      bitset  bitset of supported linkmodes
++  ``ETHTOOL_A_PORT_SUPPORTED_INTERFACES`` bitset  bitset of supported MII
++                                                  interfaces
++  ``ETHTOOL_A_PORT_TYPE``                 u32     the port type
++  ======================================= ======  =============================
++
+ Request translation
+ ===================
+ 
+@@ -2568,4 +2600,5 @@ are netlink only.
+   n/a                                 ``ETHTOOL_MSG_PHY_GET``
+   ``SIOCGHWTSTAMP``                   ``ETHTOOL_MSG_TSCONFIG_GET``
+   ``SIOCSHWTSTAMP``                   ``ETHTOOL_MSG_TSCONFIG_SET``
++  n/a                                 ``ETHTOOL_MSG_PORT_GET``
+   =================================== =====================================
+--- a/include/uapi/linux/ethtool_netlink_generated.h
++++ b/include/uapi/linux/ethtool_netlink_generated.h
+@@ -77,6 +77,14 @@ enum ethtool_pse_event {
+ 	ETHTOOL_PSE_EVENT_SW_PW_CONTROL_ERROR = 64,
+ };
+ 
++/*
++ * type of physical connector
++ */
++enum ethtool_port_type {
++	ETHTOOL_PORT_TYPE_MDI,
++	ETHTOOL_PORT_TYPE_SFP,
++};
++
+ enum {
+ 	ETHTOOL_A_HEADER_UNSPEC,
+ 	ETHTOOL_A_HEADER_DEV_INDEX,
+@@ -804,6 +812,17 @@ enum {
+ };
+ 
+ enum {
++	ETHTOOL_A_PORT_HEADER = 1,
++	ETHTOOL_A_PORT_ID,
++	ETHTOOL_A_PORT_SUPPORTED_MODES,
++	ETHTOOL_A_PORT_SUPPORTED_INTERFACES,
++	ETHTOOL_A_PORT_TYPE,
++
++	__ETHTOOL_A_PORT_CNT,
++	ETHTOOL_A_PORT_MAX = (__ETHTOOL_A_PORT_CNT - 1)
++};
++
++enum {
+ 	ETHTOOL_MSG_USER_NONE = 0,
+ 	ETHTOOL_MSG_STRSET_GET = 1,
+ 	ETHTOOL_MSG_LINKINFO_GET,
+@@ -855,6 +874,7 @@ enum {
+ 	ETHTOOL_MSG_RSS_SET,
+ 	ETHTOOL_MSG_RSS_CREATE_ACT,
+ 	ETHTOOL_MSG_RSS_DELETE_ACT,
++	ETHTOOL_MSG_PORT_GET = 52,
+ 
+ 	__ETHTOOL_MSG_USER_CNT,
+ 	ETHTOOL_MSG_USER_MAX = (__ETHTOOL_MSG_USER_CNT - 1)
+@@ -915,6 +935,7 @@ enum {
+ 	ETHTOOL_MSG_RSS_CREATE_ACT_REPLY,
+ 	ETHTOOL_MSG_RSS_CREATE_NTF,
+ 	ETHTOOL_MSG_RSS_DELETE_NTF,
++	ETHTOOL_MSG_PORT_GET_REPLY = 55,
+ 
+ 	__ETHTOOL_MSG_KERNEL_CNT,
+ 	ETHTOOL_MSG_KERNEL_MAX = (__ETHTOOL_MSG_KERNEL_CNT - 1)

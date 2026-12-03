@@ -1,0 +1,28 @@
+From 8af404a3844bf036cd54ed5302e1cad1f3d75200 Mon Sep 17 00:00:00 2001
+From: Maxime Chevallier <maxime.chevallier@bootlin.com>
+Date: Fri, 16 Oct 2026 15:31:05 +0200
+Subject: [PATCH] Documentation: networking: Update phy_port status
+
+Describe the SFP topology follow-up without claiming SFP representation is
+part of this backport, and document that the ethtool netlink query is now
+available for the PHY-controlled ports covered here.
+---
+ Documentation/networking/phy-port.rst | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+--- a/Documentation/networking/phy-port.rst
++++ b/Documentation/networking/phy-port.rst
+@@ -102,10 +102,9 @@ will eventually be able to report its ow
+ Next steps
+ ==========
+ 
+-As of writing this documentation, only ports controlled by PHY devices are
+-supported. The next steps will be to add the Netlink API to expose these
+-to userspace and add support for raw ports (controlled by some firmware, and directly
+-managed by the NIC driver).
++PHY-controlled ports can be queried by userspace through the ethtool netlink
++API. Raw ports (controlled by firmware and managed directly by a NIC driver)
++are not yet supported by this implementation.
+ 
+ Another parallel task is the introduction of a MII muxing framework to allow the
+ control of non-PHY driver multi-port setups.
