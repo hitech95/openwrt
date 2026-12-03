@@ -1,0 +1,160 @@
+From 51ebb13c1d9658328b66b8f67e7992f708567807 Mon Sep 17 00:00:00 2001
+From: Maxime Chevallier <maxime.chevallier@bootlin.com>
+Date: Fri, 16 Oct 2026 15:31:00 +0200
+Subject: [PATCH] net: phylink: Represent PHY-less SFP modules with phy_port
+
+Create a topology port for an inserted PHY-less module in a MAC-driven
+SFP cage. Keep the module port distinct from the cage port, and derive its
+link modes from the module capabilities and the interfaces supported by
+the cage.
+
+This backport carries the phylink path and shared capability helper only;
+the PHY-driven SFP path and its additional phy_device state are not needed
+for this MAC-driven cage support.
+
+Signed-off-by: Maxime Chevallier <maxime.chevallier@bootlin.com>
+---
+ drivers/net/phy/phy-caps.h | 2 ++
+ drivers/net/phy/phy_caps.c | 26 ++++++++++++++++++++++++++
+ drivers/net/phy/phylink.c  | 62 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 89 insertions(+), 1 deletion(-)
+
+--- a/drivers/net/phy/phy-caps.h
++++ b/drivers/net/phy/phy-caps.h
+@@ -64,5 +64,7 @@ void phy_caps_medium_get_supported(unsig
+ 				   enum ethtool_link_medium medium,
+ 				   int lanes);
+ u32 phy_caps_mediums_from_linkmodes(unsigned long *linkmodes);
++void phy_caps_linkmode_filter_ifaces(unsigned long *to, const unsigned long *from,
++				     const unsigned long *interfaces);
+ 
+ #endif /* __PHY_CAPS_H */
+--- a/drivers/net/phy/phy_caps.c
++++ b/drivers/net/phy/phy_caps.c
+@@ -441,3 +441,29 @@ u32 phy_caps_mediums_from_linkmodes(unsi
+ 	return mediums;
+ }
+ EXPORT_SYMBOL_GPL(phy_caps_mediums_from_linkmodes);
++
++/**
++ * phy_caps_linkmode_filter_ifaces() - Filter linkmodes with an interface list
++ * @to: Stores the filtered linkmodes
++ * @from: Linkmodes to filter
++ * @interfaces: Bitfield of phy_interface_t that we use for filtering
++ *
++ * Filter the provided linkmodes, only to keep the ones we can possibly achieve
++ * when using any of the provided MII interfaces.
++ */
++void phy_caps_linkmode_filter_ifaces(unsigned long *to,
++				     const unsigned long *from,
++				     const unsigned long *interfaces)
++{
++	__ETHTOOL_DECLARE_LINK_MODE_MASK(ifaces_supported) = {};
++	unsigned int ifaces_caps = 0;
++	phy_interface_t interface;
++
++	for_each_set_bit(interface, interfaces, PHY_INTERFACE_MODE_MAX)
++		ifaces_caps |= phy_caps_from_interface(interface);
++
++	phy_caps_linkmodes(ifaces_caps, ifaces_supported);
++
++	linkmode_and(to, from, ifaces_supported);
++}
++EXPORT_SYMBOL_GPL(phy_caps_linkmode_filter_ifaces);
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -96,6 +96,7 @@ struct phylink {
+ 	__ETHTOOL_DECLARE_LINK_MODE_MASK(sfp_support);
+ 	u8 sfp_port;
+ 	struct phy_port *sfp_cage_port;
++	struct phy_port *mod_port;
+ 
+ 	struct eee_config eee_cfg;
+ };
+@@ -3845,16 +3846,63 @@ static int phylink_sfp_module_insert(voi
+ 	return phylink_sfp_config_optical(pl);
+ }
+ 
++static void phylink_del_sfp_mod_port(struct phylink *pl);
++
+ static void phylink_sfp_module_remove(void *upstream)
+ {
+ 	struct phylink *pl = upstream;
+ 
+ 	phy_interface_zero(pl->sfp_interfaces);
++	phylink_del_sfp_mod_port(pl);
++}
++static int phylink_add_sfp_mod_port(struct phylink *pl)
++{
++	DECLARE_PHY_INTERFACE_MASK(interfaces);
++	const struct sfp_module_caps *caps;
++	struct phy_port *port;
++	int ret = 0;
++
++	if (!pl->sfp_cage_port)
++		return 0;
++
++	port = phy_port_alloc();
++	if (!port)
++		return -ENOMEM;
++
++	port->active = true;
++
++	caps = sfp_get_module_caps(pl->sfp_bus);
++
++	phy_interface_and(interfaces, pl->sfp_cage_port->interfaces,
++			  caps->interfaces);
++	phy_caps_linkmode_filter_ifaces(port->supported, caps->link_modes,
++					interfaces);
++
++	ret = phy_link_topo_add_port(pl->netdev, port);
++	if (ret) {
++		phy_port_destroy(port);
++		return ret;
++	}
++
++	pl->mod_port = port;
++
++	return 0;
++}
++
++static void phylink_del_sfp_mod_port(struct phylink *pl)
++{
++	if (!pl->mod_port)
++		return;
++
++	phy_link_topo_del_port(pl->netdev, pl->mod_port);
++	phy_port_destroy(pl->mod_port);
++	pl->mod_port = NULL;
+ }
+ 
+ static int phylink_sfp_module_start(void *upstream)
+ {
+ 	struct phylink *pl = upstream;
++	int ret;
+ 
+ 	/* If this SFP module has a PHY, start the PHY now. */
+ 	if (pl->phydev) {
+@@ -3862,13 +3910,21 @@ static int phylink_sfp_module_start(void
+ 		return 0;
+ 	}
+ 
++	ret = phylink_add_sfp_mod_port(pl);
++	if (ret)
++		return ret;
++
+ 	/* If the module may have a PHY but we didn't detect one we
+ 	 * need to configure the MAC here.
+ 	 */
+ 	if (!pl->sfp_may_have_phy)
+ 		return 0;
+ 
+-	return phylink_sfp_config_optical(pl);
++	ret = phylink_sfp_config_optical(pl);
++	if (ret)
++		phylink_del_sfp_mod_port(pl);
++
++	return ret;
+ }
+ 
+ static void phylink_sfp_module_stop(void *upstream)

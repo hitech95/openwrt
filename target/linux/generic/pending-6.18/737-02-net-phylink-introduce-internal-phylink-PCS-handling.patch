@@ -362,13 +362,14 @@ Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
  free_pl:
  	kfree(pl);
  	return ERR_PTR(ret);
-@@ -1944,11 +2083,20 @@ EXPORT_SYMBOL_GPL(phylink_create);
+@@ -1944,12 +2083,21 @@ EXPORT_SYMBOL_GPL(phylink_create);
   */
  void phylink_destroy(struct phylink *pl)
  {
 +	struct phylink_pcs *pcs, *tmp;
 +
  	sfp_bus_del_upstream(pl->sfp_bus);
+ 	phylink_destroy_sfp_cage_port(pl);
  	if (pl->link_gpio)
  		gpiod_put(pl->link_gpio);
  
@@ -383,7 +384,7 @@ Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
  	kfree(pl);
  }
  EXPORT_SYMBOL_GPL(phylink_destroy);
-@@ -2435,8 +2583,15 @@ void phylink_pcs_change(struct phylink_p
+@@ -2494,8 +3323,15 @@ void phylink_pcs_change(struct phylink_p
  {
  	struct phylink *pl = pcs->phylink;
  
@@ -411,7 +412,7 @@ Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
  
  enum {
  	MLO_PAUSE_NONE,
-@@ -150,12 +151,18 @@ enum phylink_op_type {
+@@ -150,12 +160,18 @@ enum phylink_op_type {
   *		     if MAC link is at %MLO_AN_FIXED mode.
   * @supported_interfaces: bitmap describing which PHY_INTERFACE_MODE_xxx
   *                        are supported by the MAC/PCS.
@@ -430,7 +431,7 @@ Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
   */
  struct phylink_config {
  	struct device *dev;
-@@ -168,11 +175,17 @@ struct phylink_config {
+@@ -168,11 +604,17 @@ struct phylink_config {
  	void (*get_fixed_state)(struct phylink_config *config,
  				struct phylink_link_state *state);
  	DECLARE_PHY_INTERFACE_MASK(supported_interfaces);
@@ -448,7 +449,7 @@ Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
  };
  
  void phylink_limit_mac_speed(struct phylink_config *config, u32 max_speed);
-@@ -468,6 +481,9 @@ struct phylink_pcs {
+@@ -468,6 +1060,9 @@ struct phylink_pcs {
  	struct phylink *phylink;
  	bool poll;
  	bool rxc_always_on;
