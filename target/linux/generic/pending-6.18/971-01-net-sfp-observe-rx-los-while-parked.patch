@@ -1,0 +1,143 @@
+Subject: [PATCH] net: sfp: sample normalized RX LOS without starting the socket
+
+Return an errno for invalid signals; reuse module quirks, GPIO and A2 status.
+No operational event or transmitter state changes on a read.
+
+LOS polarity follows sfp_los_event_active(): a module advertising neither or
+both LOS option bits has no usable LOS and is reported as unsupported.
+
+The returned epoch advances on presence/LOS transitions seen by
+sfp_check_state(). Soft (A2) LOS is not polled while the socket is parked, so
+for that case the epoch also advances when two successive samples differ.
+
+--- a/drivers/net/phy/sfp-bus.c
++++ b/drivers/net/phy/sfp-bus.c
+@@ -39,6 +39,18 @@ const struct sfp_module_caps *sfp_get_mo
+ }
+ EXPORT_SYMBOL_GPL(sfp_get_module_caps);
+ 
++/* Query only, including when parked. 1 = asserted, 0 = clear; an errno
++ * means there is no trustworthy sample. Caller holds RTNL for bus lifetime.
++ */
++int sfp_get_rx_los(struct sfp_bus *bus, u32 *changes)
++{
++	ASSERT_RTNL();
++	if (!bus || !bus->registered || !bus->socket_ops->get_rx_los)
++		return -ENODEV;
++	return bus->socket_ops->get_rx_los(bus->sfp, changes);
++}
++EXPORT_SYMBOL_GPL(sfp_get_rx_los);
++
+ static void sfp_module_parse_port(struct sfp_bus *bus,
+ 				  const struct sfp_eeprom_id *id)
+ {
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -296,6 +296,8 @@ struct sfp {
+ 	struct mutex st_mutex;			/* Protects state */
+ 	unsigned int state_hw_drive;
+ 	unsigned int state_hw_mask;
++	u32 rx_signal_changes; /* sampled presence/LOS transitions, under RTNL */
++	u8 rx_los_soft_last; /* parked soft LOS sample + 1, 0 = none, RTNL */
+ 	unsigned int state_soft_mask;
+ 	unsigned int state_ignore_mask;
+ 	unsigned int state;
+@@ -3208,7 +3210,55 @@ static int sfp_module_eeprom_by_page(str
+ 			page->data, page->length);
+ };
+ 
++/* Passive measurement only: never drive TX_DISABLE, start the module, or
++ * feed the operational state machine. Module identity/quirks are stable
++ * under RTNL. Never turn an unreadable or ignored LOS into "clear".
++ */
++static int sfp_get_rx_los_sample(struct sfp *sfp, u32 *changes)
++{
++	u16 opts = be16_to_cpu(sfp->id.ext.options) &
++		(SFP_OPTIONS_LOS_NORMAL | SFP_OPTIONS_LOS_INVERTED);
++	u8 status;
++	int ret;
++
++	ASSERT_RTNL();
++	*changes = sfp->rx_signal_changes;
++	if (sfp->sm_mod_state != SFP_MOD_PRESENT)
++		return -ENODEV;
++	if (sfp->state_ignore_mask & SFP_F_LOS ||
++	    (opts != SFP_OPTIONS_LOS_NORMAL && opts != SFP_OPTIONS_LOS_INVERTED))
++		return -EOPNOTSUPP;
++	if (sfp->state_hw_mask & SFP_F_LOS) {
++		ret = gpiod_get_value_cansleep(sfp->gpio[GPIO_LOS]);
++		if (ret < 0)
++			return ret;
++		return !!ret ^ (opts == SFP_OPTIONS_LOS_INVERTED);
++	}
++	if (!sfp->have_a2 || !(sfp->id.ext.enhopts & SFP_ENHOPTS_SOFT_RX_LOS))
++		return -EOPNOTSUPP;
++	ret = sfp_read(sfp, true, SFP_STATUS, &status, sizeof(status));
++	if (ret != sizeof(status))
++		return ret < 0 ? ret : -EIO;
++	ret = !!(status & SFP_STATUS_RX_LOS) ^ (opts == SFP_OPTIONS_LOS_INVERTED);
++
++	/* Soft LOS is only polled while the socket is started, so a parked
++	 * module's transitions never reach sfp_check_state(). Advance the
++	 * epoch from successive samples instead, so readers can still tell
++	 * that the signal changed between two observations.
++	 */
++	if (!(sfp->state_soft_mask & SFP_F_LOS)) {
++		if (sfp->rx_los_soft_last && sfp->rx_los_soft_last != ret + 1)
++			sfp->rx_signal_changes++;
++		sfp->rx_los_soft_last = ret + 1;
++		*changes = sfp->rx_signal_changes;
++	} else {
++		sfp->rx_los_soft_last = 0;
++	}
++	return ret;
++}
++
+ static const struct sfp_socket_ops sfp_module_ops = {
++	.get_rx_los = sfp_get_rx_los_sample,
+ 	.attach = sfp_attach,
+ 	.detach = sfp_detach,
+ 	.start = sfp_start,
+@@ -3237,6 +3287,10 @@ static void sfp_check_state(struct sfp *
+ 	state = sfp_get_state(sfp);
+ 	changed = state ^ sfp->state;
+ 	changed &= SFP_F_PRESENT | SFP_F_LOS | SFP_F_TX_FAULT;
++	if (changed & (SFP_F_PRESENT | SFP_F_LOS))
++		sfp->rx_signal_changes++;
++	if (changed & SFP_F_PRESENT)
++		sfp->rx_los_soft_last = 0;
+ 
+ 	for (i = 0; i < GPIO_MAX; i++)
+ 		if (changed & BIT(i))
+--- a/drivers/net/phy/sfp.h
++++ b/drivers/net/phy/sfp.h
+@@ -16,6 +16,7 @@ struct sfp_quirk {
+ };
+ 
+ struct sfp_socket_ops {
++	int (*get_rx_los)(struct sfp *sfp, u32 *changes);
+ 	void (*attach)(struct sfp *sfp);
+ 	void (*detach)(struct sfp *sfp);
+ 	void (*start)(struct sfp *sfp);
+--- a/include/linux/sfp.h
++++ b/include/linux/sfp.h
+@@ -576,6 +576,7 @@ struct sfp_upstream_ops {
+ };
+ 
+ #if IS_ENABLED(CONFIG_SFP)
++int sfp_get_rx_los(struct sfp_bus *bus, u32 *changes);
+ const struct sfp_module_caps *sfp_get_module_caps(struct sfp_bus *bus);
+ phy_interface_t sfp_select_interface(struct sfp_bus *bus,
+ 				     const unsigned long *link_modes);
+@@ -596,6 +597,11 @@ int sfp_bus_add_upstream(struct sfp_bus
+ void sfp_bus_del_upstream(struct sfp_bus *bus);
+ const char *sfp_get_name(struct sfp_bus *bus);
+ #else
++static inline int sfp_get_rx_los(struct sfp_bus *bus, u32 *changes)
++{
++	return -EOPNOTSUPP;
++}
++
+ static inline const struct sfp_module_caps *
+ sfp_get_module_caps(struct sfp_bus *bus)
+ {

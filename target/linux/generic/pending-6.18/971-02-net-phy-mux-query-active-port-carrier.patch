@@ -1,0 +1,42 @@
+Subject: [PATCH] net: phy_mux: query carrier of the selected port
+
+Attribute netdev carrier under RTNL. Return unknown for unselected ports.
+This discussion patch depends on the provider API rebased in 970.
+
+--- a/drivers/net/phy/phy_mux.c
++++ b/drivers/net/phy/phy_mux.c
+@@ -132,6 +132,24 @@ struct net_device *phy_mux_netdev(struct
+ }
+ EXPORT_SYMBOL_GPL(phy_mux_netdev);
+ 
++/* Sample the parent's resolved carrier only while it belongs to this port.
++ * In particular, carrier-off during administrative stop is not a measurement
++ * of the standby medium. No cached carrier or policy in the framework.
++ */
++int phy_mux_port_carrier(struct phy_mux_port *port, u32 *changes)
++{
++	struct phy_mux *mux = port->mux;
++
++	ASSERT_RTNL();
++	if (mux->state != PHY_MUX_STARTED || mux->current_port != port ||
++	    !mux->netdev || !netif_running(mux->netdev))
++		return -ENODATA;
++	*changes = (u32)atomic_read(&mux->netdev->carrier_up_count) +
++		   atomic_read(&mux->netdev->carrier_down_count);
++	return netif_carrier_ok(mux->netdev);
++}
++EXPORT_SYMBOL_GPL(phy_mux_port_carrier);
++
+ int phy_mux_activate(struct phy_mux_port *port)
+ {
+ 	ASSERT_RTNL();
+--- a/include/linux/phy_mux.h
++++ b/include/linux/phy_mux.h
+@@ -91,6 +91,7 @@ struct phy_mux *phy_mux_alloc(struct dev
+ 			      const struct phy_mux_driver_ops *ops, void *drvdata);
+ struct net_device *phy_mux_netdev(struct phy_mux *mux);
+ int phy_mux_activate(struct phy_mux_port *port);
++int phy_mux_port_carrier(struct phy_mux_port *port, u32 *changes);
+ int phy_mux_fwnode_add_ports(struct phy_mux *mux,
+ 			     const struct fwnode_handle *fwnode,
+ 			     int (*init_port)(struct phy_mux_port *port,

@@ -1,0 +1,58 @@
+Subject: [PATCH] net: mii-mux-controlled: expose per-port observations
+
+OpenWrt prototype sysfs snapshot; separate from generic kernel interfaces.
+
+--- a/drivers/net/phy/mii_mux_controlled.c
++++ b/drivers/net/phy/mii_mux_controlled.c
+@@ -7,6 +7,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+ #include <linux/rtnetlink.h>
++#include <linux/sfp.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
+ 
+@@ -213,9 +214,43 @@ static ssize_t endpoint_status_show(stru
+ }
+ static DEVICE_ATTR_RO(endpoint_status);
+ 
++/* Split from endpoint_status to keep both snapshots within PAGE_SIZE for 64
++ * ports. A reader drives sampling; no GPIO ownership or background I2C work.
++ */
++static ssize_t port_observations_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct controlled_mux *c = dev_get_drvdata(dev);
++	struct phy_mux_port *port;
++	unsigned long id;
++	ssize_t n = 0;
++
++	rtnl_lock();
++	xa_for_each(&c->ports, id, port) {
++		u32 links = 0, signals = 0;
++		int carrier = phy_mux_port_carrier(port, &links), los = -ENODATA;
++
++		if (port->type == PHY_MUX_PORT_SFP) {
++			struct sfp_bus *bus = sfp_bus_find_fwnode(port->fwnode);
++
++			if (!IS_ERR_OR_NULL(bus)) {
++				los = sfp_get_rx_los(bus, &signals);
++				sfp_bus_put(bus);
++			}
++		}
++		n += sysfs_emit_at(buf, n, "%lu carrier=%s los=%s epoch=%x:%x\n", id,
++			carrier < 0 ? "unknown" : carrier ? "up" : "down",
++			los < 0 ? "unknown" : los ? "asserted" : "clear", links, signals);
++	}
++	rtnl_unlock();
++	return n;
++}
++static DEVICE_ATTR_RO(port_observations);
++
+ static struct attribute *controlled_attrs[] = {
+ 	&dev_attr_requested_endpoint.attr,
+ 	&dev_attr_endpoint_status.attr,
++	&dev_attr_port_observations.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(controlled);
