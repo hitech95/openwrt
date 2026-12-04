@@ -1,0 +1,424 @@
+Subject: [PATCH 3/3] net: phy: add the OpenWrt controlled MII mux provider
+
+Add an opt-in gpio-mux consumer for a single physical selector. This
+OpenWrt provider owns DT-index mapping, takes-precedence auto/manual
+policy, GPIO route holds, rollback and prototype sysfs status/control.
+
+
+--- /dev/null
++++ b/Documentation/devicetree/bindings/net/openwrt,mii-mux-controlled.yaml
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/net/openwrt,mii-mux-controlled.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Software-controlled Ethernet MII multiplexer (OpenWrt prototype)
++
++maintainers:
++  - OpenWrt Developers <openwrt-devel@lists.openwrt.org>
++
++description: |
++  The mux controller state matches the selected child port's reg. One to
++  64 ports and at most one SFP cage are supported; IDs may be sparse. The
++  port at index zero is the default in manual mode. Any takes-precedence
++  flag enables automatic selection at boot. Among available ports, the
++  lowest preferred index wins, otherwise the lowest available index wins.
++
++allOf:
++  - $ref: mii-mux.yaml#
++
++properties:
++  compatible:
++    const: openwrt,mii-mux-controlled
++  '#address-cells':
++    const: 1
++  '#size-cells':
++    const: 0
++  mux-controls:
++    maxItems: 1
++  settle-time-us:
++    description: Minimum delay after a selector change before using the route.
++    maximum: 1000000
++
++patternProperties:
++  '^port@[0-9a-f]+$':
++    $ref: mii-mux.yaml#/$defs/port
++    properties:
++      takes-precedence:
++        type: boolean
++        description: Prefer this endpoint when it is available in automatic mode.
++    unevaluatedProperties: false
++
++required:
++  - compatible
++  - mux-controls
++  - '#address-cells'
++  - '#size-cells'
++  - port@0
++
++additionalProperties: false
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -35,6 +35,13 @@ config PHY_MUX
+ 	  time. This adds the infrastructure to represent such multiplexers
+ 	  and to select which port carries the link.
+ 
++config MII_MUX_CONTROLLED
++	tristate "Explicitly controlled Ethernet MII multiplexer (experimental)"
++	depends on PHY_MUX && OF && MULTIPLEXER
++	help
++	  Bind a mux control to an MII mux. A preferred port enables automatic
++	  availability-based selection at boot. Userspace can override it.
++
+ config SWPHY
+ 	bool
+ 
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -7,6 +7,7 @@ libphy-y			:= phy.o phy-c45.o phy-core.o
+ mdio-bus-y			+= mdio_bus.o mdio_device.o
+ 
+ libphy-$(CONFIG_PHY_MUX)		+= phy_mux.o
++obj-$(CONFIG_MII_MUX_CONTROLLED)	+= mii_mux_controlled.o
+ 
+ ifdef CONFIG_PHYLIB
+ # built-in whenever PHYLIB is built-in or module
+--- /dev/null
++++ b/drivers/net/phy/mii_mux_controlled.c
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* One hardware selector, N indexed ports; change routes with the MAC down. */
++#include <linux/module.h>
++#include <linux/mux/consumer.h>
++#include <linux/netdevice.h>
++#include <linux/phy_mux.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/rtnetlink.h>
++#include <linux/workqueue.h>
++#include <linux/xarray.h>
++
++struct controlled_port {
++	u32 index;
++	bool preferred;
++};
++
++struct controlled_mux {
++	struct device *dev;
++	struct phy_mux *mux;
++	struct mux_control *control;
++	u32 delay_us;
++	bool held;
++	bool automatic, removing;
++	int route_error, restore_error, activation_error;
++	struct phy_mux_port *commanded;
++	struct xarray ports; /* indexed by DT reg, independent of framework ID */
++	struct work_struct work;
++};
++
++static int controlled_route(struct controlled_mux *c, struct phy_mux_port *port)
++{
++	struct controlled_port *cp = port->drvdata;
++	int ret;
++
++	if (c->held) {
++		ret = mux_control_deselect(c->control);
++		c->held = false; /* deselect releases the semaphore even on error */
++		if (ret)
++			return ret;
++	}
++	ret = mux_control_try_select_delay(c->control, cp->index, c->delay_us);
++	c->held = !ret;
++	return ret;
++}
++
++static struct phy_mux_port *controlled_preferred(struct controlled_mux *c)
++{
++	struct phy_mux_port *port, *fallback = NULL;
++	unsigned long id;
++
++	xa_for_each(&c->ports, id, port) {
++		struct controlled_port *cp = port->drvdata;
++
++		if (!port->available)
++			continue;
++		if (cp->preferred)
++			return port;
++		if (!fallback)
++			fallback = port;
++	}
++	return fallback ?: c->commanded ?: xa_load(&c->ports, 0);
++}
++
++static int controlled_change_route(struct controlled_mux *c, struct phy_mux_port *port)
++{
++	struct net_device *dev = phy_mux_netdev(c->mux);
++	int ret, reopen;
++
++	ASSERT_RTNL();
++	if (c->commanded == port)
++		return 0;
++	if (dev) {
++		if (!netif_running(dev))
++			return -EBUSY;
++		dev_close(dev);
++	}
++	if (phy_mux_netdev(c->mux)) {
++		ret = -EBUSY;
++		goto restart;
++	}
++	ret = controlled_route(c, port);
++	c->route_error = ret;
++	c->restore_error = 0;
++	if (!ret) {
++		c->commanded = port;
++		c->activation_error = 0;
++	} else if (c->commanded) {
++		c->restore_error = controlled_route(c, c->commanded);
++		if (c->restore_error)
++			c->commanded = NULL;
++	}
++restart:
++	if (dev && c->commanded) {
++		reopen = dev_open(dev, NULL);
++		if (reopen) {
++			c->activation_error = reopen;
++			return ret ?: reopen;
++		}
++	}
++	return ret;
++}
++
++static int controlled_command(struct controlled_mux *c, int index)
++{
++	bool automatic = index < 0, previous = c->automatic;
++	struct phy_mux_port *port;
++	int ret;
++
++	ASSERT_RTNL();
++	if (c->removing)
++		return -ENODEV;
++	port = automatic ? controlled_preferred(c) : xa_load(&c->ports, index);
++	if (!port)
++		return -EINVAL;
++	c->automatic = automatic;
++	ret = controlled_change_route(c, port);
++	if (ret && c->commanded != port)
++		c->automatic = previous;
++	return ret;
++}
++
++static void controlled_work(struct work_struct *work)
++{
++	struct controlled_mux *c = container_of(work, struct controlled_mux, work);
++
++	rtnl_lock();
++	if (!c->removing) {
++		if (c->automatic)
++			controlled_change_route(c, controlled_preferred(c));
++		if (phy_mux_netdev(c->mux) && c->commanded)
++			c->activation_error = phy_mux_activate(c->commanded);
++		sysfs_notify(&c->dev->kobj, NULL, "endpoint_status");
++	}
++	rtnl_unlock();
++}
++
++static void controlled_update(void *priv)
++{
++	struct controlled_mux *c = priv;
++
++	if (!c->removing)
++		queue_work(system_freezable_power_efficient_wq, &c->work);
++}
++
++static int controlled_prepare_attach(void *priv)
++{
++	struct controlled_mux *c = priv;
++
++	if (c->removing)
++		return -ENODEV;
++	return c->commanded ? 0 : -ENOLINK;
++}
++
++static const struct phy_mux_driver_ops controlled_ops = {
++	.update = controlled_update,
++	.prepare_attach = controlled_prepare_attach,
++};
++
++static ssize_t requested_endpoint_store(struct device *dev,
++		struct device_attribute *attr, const char *buf, size_t count)
++{
++	struct controlled_mux *c = dev_get_drvdata(dev);
++	int index;
++	int ret;
++
++	if (sysfs_streq(buf, "auto")) {
++		index = -1;
++	} else {
++		ret = kstrtoint(buf, 10, &index);
++		if (ret || index < 0)
++			return ret ?: -EINVAL;
++	}
++	rtnl_lock();
++	ret = controlled_command(c, index);
++	rtnl_unlock();
++	sysfs_notify(&dev->kobj, NULL, "endpoint_status");
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(requested_endpoint);
++
++static ssize_t endpoint_status_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct controlled_mux *c = dev_get_drvdata(dev);
++	struct phy_mux_port *port;
++	unsigned long id;
++	int active = -1, commanded = -1;
++	struct net_device *netdev;
++	ssize_t n;
++
++	rtnl_lock();
++	netdev = phy_mux_netdev(c->mux);
++	xa_for_each(&c->ports, id, port) {
++		if (port->selected)
++			active = id;
++		if (port == c->commanded)
++			commanded = id;
++	}
++	n = sysfs_emit(buf, "mode=%s netdev=%s commanded=%d active=%d route_error=%d restore_error=%d activation_error=%d\n",
++		       c->automatic ? "auto" : "manual",
++		       netdev ? netdev->name : "unknown", commanded, active,
++		       c->route_error, c->restore_error, c->activation_error);
++	xa_for_each(&c->ports, id, port) {
++		struct controlled_port *cp = port->drvdata;
++
++		n += sysfs_emit_at(buf, n, "%lu %s preferred=%u available=%u\n", id,
++			port->type == PHY_MUX_PORT_SFP ? "sfp" : "phy",
++			cp->preferred, port->available);
++	}
++	rtnl_unlock();
++	return n;
++}
++static DEVICE_ATTR_RO(endpoint_status);
++
++static struct attribute *controlled_attrs[] = {
++	&dev_attr_requested_endpoint.attr,
++	&dev_attr_endpoint_status.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(controlled);
++
++static int controlled_init_port(struct phy_mux_port *port,
++				struct fwnode_handle *child, void *data)
++{
++	struct controlled_mux *c = data;
++	struct controlled_port *cp;
++	int ret;
++
++	cp = devm_kzalloc(c->dev, sizeof(*cp), GFP_KERNEL);
++	if (!cp)
++		return -ENOMEM;
++	ret = fwnode_property_read_u32(child, "reg", &cp->index);
++	if (ret)
++		return ret;
++	cp->preferred = fwnode_property_read_bool(child, "takes-precedence");
++	c->automatic |= cp->preferred;
++	port->drvdata = cp;
++	return xa_insert(&c->ports, cp->index, port, GFP_KERNEL);
++}
++
++static int controlled_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct fwnode_handle *child;
++	struct controlled_mux *c;
++	u32 id;
++	bool has_zero = false;
++	int ret, n = 0;
++
++	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->control = devm_mux_control_get(dev, NULL);
++	if (IS_ERR(c->control))
++		return dev_err_probe(dev, PTR_ERR(c->control), "mux control\n");
++	if (device_property_present(dev, "settle-time-us") &&
++	    (device_property_read_u32(dev, "settle-time-us", &c->delay_us) ||
++	     c->delay_us > USEC_PER_SEC))
++		return -EINVAL;
++	fwnode_for_each_available_child_node(dev_fwnode(dev), child) {
++		if (++n > 64 || fwnode_property_read_u32(child, "reg", &id) ||
++		    id >= mux_control_states(c->control) || id > INT_MAX ||
++		    fwnode_property_present(child, "phy-handle") ==
++		    fwnode_property_present(child, "sfp")) {
++			fwnode_handle_put(child);
++			return -EINVAL;
++		}
++		has_zero |= id == 0;
++	}
++	if (!has_zero)
++		return -EINVAL;
++	c->mux = phy_mux_alloc(dev, n, &controlled_ops, c);
++	if (IS_ERR(c->mux))
++		return PTR_ERR(c->mux);
++	platform_set_drvdata(pdev, c);
++	c->dev = dev;
++	xa_init(&c->ports);
++	INIT_WORK(&c->work, controlled_work);
++	ret = phy_mux_fwnode_add_ports(c->mux, dev_fwnode(dev), controlled_init_port);
++	if (ret)
++		goto free;
++	rtnl_lock();
++	ret = controlled_command(c, c->automatic ? -1 : 0);
++	rtnl_unlock();
++	if (ret)
++		goto free;
++	ret = phy_mux_register(c->mux);
++	if (!ret)
++		return 0;
++	mux_control_deselect(c->control);
++free:
++	xa_destroy(&c->ports);
++	phy_mux_free(c->mux);
++	return ret;
++}
++
++static void controlled_remove(struct platform_device *pdev)
++{
++	struct controlled_mux *c = platform_get_drvdata(pdev);
++	struct net_device *dev;
++
++	rtnl_lock();
++	c->removing = true;
++	dev = phy_mux_netdev(c->mux);
++	if (dev && netif_running(dev))
++		dev_close(dev);
++	rtnl_unlock();
++	phy_mux_unregister(c->mux);
++	disable_work_sync(&c->work);
++	xa_destroy(&c->ports);
++	phy_mux_free(c->mux);
++	if (c->held)
++		mux_control_deselect(c->control);
++}
++
++static const struct of_device_id controlled_of_match[] = {
++	{ .compatible = "openwrt,mii-mux-controlled" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, controlled_of_match);
++
++static struct platform_driver controlled_driver = {
++	.probe = controlled_probe,
++	.remove = controlled_remove,
++	.driver = {
++		.name = "mii-mux-controlled",
++		.of_match_table = controlled_of_match,
++		.dev_groups = controlled_groups,
++	},
++};
++module_platform_driver(controlled_driver);
++MODULE_DESCRIPTION("MII mux with automatic precedence and manual selection");
++MODULE_LICENSE("GPL");
