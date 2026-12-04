@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-2.0-only
+import * as fs from 'fs';
+const root = '/sys/bus/platform/drivers/mii-mux-controlled/';
+
+export function devices() {
+	return filter(fs.lsdir(root) ?? [], d => match(d, /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/) && fs.stat(root + d + '/endpoint_status'));
+}
+
+function fields(line) {
+	let obj = {};
+	for (let word in split(trim(line), /\s+/)) {
+		let kv = split(word, '=');
+		if (length(kv) == 2) obj[kv[0]] = kv[1];
+	}
+	return obj;
+}
+
+export function snapshot(d) {
+	let path = root + d + '/';
+	let first = fs.readfile(path + 'endpoint_status');
+	if (first == null) return null;
+	let obs = fs.readfile(path + 'port_observations');
+	if (first != fs.readfile(path + 'endpoint_status')) return null; // switching or unbound
+	let lines = split(trim(first), '\n'), s = fields(shift(lines));
+	s.device = d; s.ports = {}; s.observations_supported = obs != null;
+	for (let line in lines) {
+		let parts = split(line, ' '), f = fields(line);
+		s.ports[parts[0]] = { kind: parts[1], preferred: f.preferred == '1',
+			available: f.available == '1', carrier: 'unknown', los: 'unknown' };
+	}
+	for (let line in split(trim(obs ?? ''), '\n')) {
+		let id = split(line, ' ')[0], f = fields(line);
+		if (!s.ports[id]) continue;
+		s.ports[id].carrier = f.carrier ?? 'unknown'; s.ports[id].los = f.los ?? 'unknown';
+		s.ports[id].epoch = f.epoch;
+	}
+	s.sampled_at = clock(true)[0];
+	return s;
+}
+
+export function command(d, value) {
+	let data = value + '\n';
+	return fs.writefile(root + d + '/requested_endpoint', data) == length(data);
+}
+
+// Drive a LED class device by hand; the trigger is cleared once per LED.
+const leds = '/sys/class/leds/';
+export function set_led(name, on) {
+	if (type(name) != 'string' || !match(name, /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/))
+		return false;
+	let path = leds + name + '/';
+	if (!fs.stat(path + 'brightness')) return false;
+	if (!match(fs.readfile(path + 'trigger') ?? '', /\[none\]/))
+		fs.writefile(path + 'trigger', 'none');
+	let max = trim(fs.readfile(path + 'max_brightness') ?? '1');
+	return fs.writefile(path + 'brightness', on ? max : '0') != null;
+}

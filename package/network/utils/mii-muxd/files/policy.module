@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Pure decision step: monotonic seconds in, at most one command out.
+export const defaults = { down_s: 2, clear_s: 10, stable_s: 5, timeout_s: 30, cooldown_s: 30, standby_trial_s: 0 };
+
+export function config(device, raw, inventory) {
+	if (type(device) != 'string' || !match(device, /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/))
+		die('Invalid controller name');
+	let c = { device, netdev: raw.netdev ?? '', mode: raw.mode ?? 'auto', ports: [] };
+	if (type(c.netdev) != 'string' || (length(c.netdev) && !match(c.netdev, /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}$/)))
+		die('Invalid network device name');
+	if (index(['auto', 'manual', 'health'], c.mode) < 0) die('Invalid mode');
+	let ports = raw.ports ?? [];
+	if (type(ports) != 'array') ports = [ ports ];
+	for (let val in ports) {
+		let id = '' + val;
+		if (!match(id, /^(0|[1-9][0-9]*)$/) || +id > 2147483647 ||
+		    index(c.ports, id) >= 0 || (inventory && !inventory[id])) die('Invalid port: ' + id);
+		push(c.ports, id);
+	}
+	if ((c.mode == 'manual' && length(c.ports) != 1) || (c.mode == 'health' && length(c.ports) < 2))
+		die('Manual requires one port; health requires an ordered list of at least two');
+	for (let k, d in defaults) {
+		let v = raw[k] ?? d;
+		if (!match('' + v, /^[0-9]+$/) || +v > 3600 || (+v < 1 && k != 'standby_trial_s')) die('Invalid seconds: ' + k);
+		c[k] = +v;
+	}
+	if (c.timeout_s <= c.stable_s) die('Trial timeout must exceed carrier confirmation time');
+	return c;
+}
+
+export function decide(c, s, h, now) {
+	if (c.mode == 'auto') return s.mode == 'auto' ? null : 'auto';
+	let cur = '' + s.commanded;
+	if (c.mode == 'manual') return s.mode == 'manual' && cur == c.ports[0] ? null : c.ports[0];
+	// An admin-down or detached device is never opened for a health check.
+	if (s.mode != 'manual' || index(c.ports, cur) < 0)
+		return index(c.ports, cur) >= 0 ? cur : c.ports[0];
+	if (!h.seen || (h.last != null && now - h.last > 3)) h.seen = {};
+	h.last = now;
+	for (let id in c.ports) {
+		let p = s.ports[id], v = h.seen[id] ?? {};
+		if (v.epoch != p.epoch) v = { epoch: p.epoch }; // flap between daemon samples
+		let ready = p.available && p.los != 'asserted' && (p.los == 'clear' || p.carrier == 'up');
+		v.ready = ready ? (v.ready ?? now) : null;
+		v.up = p.carrier == 'up' && p.los != 'asserted' ? (v.up ?? now) : null;
+		v.bad = p.carrier == 'down' || p.los == 'asserted' ? (v.bad ?? now) : null;
+		h.seen[id] = v;
+	}
+	let v = h.seen[cur];
+	if (h.trial != null) {
+		if ('' + s.active == cur && v.up != null && now - v.up >= c.stable_s) { h.trial = null; h.until = now + c.cooldown_s; }
+		else if (now >= h.deadline) {
+			let back = h.trial; h.trial = null; h.until = now + c.cooldown_s; h.seen = {};
+			return back != cur && s.ports[back].available ? back : null;
+		}
+		return null;
+	}
+	if ('' + s.active != cur) { h.seen = {}; h.blind_after = null; return null; }
+	if (now < (h.until ?? 0)) return null;
+	let failed = v.bad != null && now - v.bad >= c.down_s;
+	// When no standby carrier/LOS is observable, allow a bounded trial on
+	// failure, never invent a positive failback signal on a healthy route.
+	let candidates = failed ? slice(c.ports, 0) : slice(c.ports, 0, index(c.ports, cur));
+	if (failed && h.attempt != null) {
+		let split_at = index(candidates, h.attempt) + 1;
+		candidates = [ ...slice(candidates, split_at), ...slice(candidates, 0, split_at) ];
+	}
+	for (let id in candidates) {
+		let p = s.ports[id], r = h.seen[id].ready;
+		if (id == cur || !p.available || p.los == 'asserted' || p.carrier == 'down') continue;
+		if (!failed && r == null) {
+			// With two suspended copper PHYs there may be no standby signal.
+			// Optional, explicitly disruptive trials; zero disables them.
+			if (!c.standby_trial_s || p.carrier != 'unknown' || p.los != 'unknown') continue;
+			if (h.blind_after == null) h.blind_after = now + c.standby_trial_s;
+			if (now < h.blind_after) continue;
+		} else if (!failed && now - r < c.clear_s) continue;
+		h.blind_after = now + c.standby_trial_s;
+		h.attempt = id; h.trial = cur; h.deadline = now + c.timeout_s; h.seen = {};
+		return id;
+	}
+	return null;
+}
