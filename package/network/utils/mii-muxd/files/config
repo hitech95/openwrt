@@ -1,0 +1,14 @@
+# Unconfigured instances keep their DT boot policy. Example:
+# config mux
+#     option device 'controller-name-from-mii-muxctl-list'
+#     option netdev 'wan'  # optional display label when kernel status lacks netdev
+#     option mode 'health'
+#     list port_led '7:green:sfp'  # LED lit while port 7 is the active route
+#     list ports '7'
+#     list ports '3'
+#     option down_s '2'
+#     option clear_s '10'
+#     option stable_s '5'
+#     option timeout_s '30'
+#     option cooldown_s '30'
+#     option standby_trial_s '0'  # optional disruptive trials of an unobservable preferred port

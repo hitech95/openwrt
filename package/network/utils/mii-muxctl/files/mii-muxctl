@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Explicit device argument: never guess which WAN or mux to operate on.
+set -eu
+usage() {
+	printf '%s\n' 'usage: mii-muxctl list | status DEVICE | select DEVICE PORT_INDEX | auto DEVICE' >&2
+	exit 2
+}
+root=/sys/bus/platform/drivers/mii-mux-controlled
+case ${1:-} in
+list)
+	[ "$#" -eq 1 ] || usage
+	for path in "$root"/*; do
+		[ ! -r "$path/endpoint_status" ] || printf '%s\n' "${path##*/}"
+	done
+	exit 0 ;;
+status|auto) [ "$#" -eq 2 ] || usage ;;
+select) [ "$#" -eq 3 ] || usage
+	case $3 in ''|*[!0-9]*) usage ;; esac ;;
+*) usage ;;
+esac
+case $2 in ''|.|..|*/*) usage ;; esac
+path=$root/$2
+[ -r "$path/endpoint_status" ] || { printf 'no controlled MII mux: %s\n' "$2" >&2; exit 1; }
+if [ "$1" = select ]; then
+	printf '%s\n' "$3" > "$path/requested_endpoint" || exit 1
+elif [ "$1" = auto ]; then
+	printf 'auto\n' > "$path/requested_endpoint" || exit 1
+fi
+cat "$path/endpoint_status"
+if [ -r "$path/port_observations" ]; then
+	cat "$path/port_observations"
+fi
