@@ -1,0 +1,186 @@
+Subject: [PATCH 2/3] net: phylink: gate operations for parked SFP ports
+
+Keep an SFP socket discoverable behind a phy_mux while preventing parked
+module callbacks from reconfiguring the selected endpoint. This patch is
+only the phylink lifecycle bridge; it does not select a route or define
+automatic policy.
+
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -1459,7 +1459,7 @@ static void phylink_major_config(struct
+ 		}
+ 	}
+ 
+-	if (pl->sfp_bus) {
++	if (pl->sfp_bus && (!pl->sfp_behind_mux || READ_ONCE(pl->sfp_selected))) {
+ 		rate_kbd = phylink_interface_signal_rate(state->interface);
+ 		if (rate_kbd)
+ 			sfp_upstream_set_signal_rate(pl->sfp_bus, rate_kbd);
+@@ -2982,6 +2982,8 @@ void phylink_start(struct phylink *pl)
+ 
+ 	pl->pcs_state = PCS_STATE_STARTED;
+ 
++	if (pl->sfp_behind_mux)
++		set_bit(PHYLINK_DISABLE_LINK, &pl->phylink_disable_state);
+ 	phylink_enable_and_run_resolve(pl, PHYLINK_DISABLE_STOPPED);
+ 
+ 	if (pl->cfg_link_an_mode == MLO_AN_FIXED && pl->link_gpio) {
+@@ -3007,7 +3009,7 @@ void phylink_start(struct phylink *pl)
+ 		mod_timer(&pl->link_poll, jiffies + HZ);
+ 	if (pl->phydev)
+ 		phy_start(pl->phydev);
+-	if (pl->sfp_bus)
++	if (pl->sfp_bus && !pl->sfp_behind_mux)
+ 		sfp_upstream_start(pl->sfp_bus);
+ 	if (pl->mux_sfp_port)
+ 		phy_mux_port_set_available(pl->mux_sfp_port,
+@@ -3035,7 +3037,7 @@ void phylink_stop(struct phylink *pl)
+ 
+ 	if (pl->mux)
+ 		phy_mux_stop(pl->mux);
+-	if (pl->sfp_bus)
++	if (pl->sfp_bus && !pl->sfp_behind_mux)
+ 		sfp_upstream_stop(pl->sfp_bus);
+ 	if (pl->phydev)
+ 		phy_stop(pl->phydev);
+@@ -3527,7 +3529,7 @@ int phylink_ethtool_ksettings_set(struct
+ 	 * also cause the associated interface to be selected such that the
+ 	 * link can be configured correctly.
+ 	 */
+-	if (pl->sfp_bus) {
++	if (pl->sfp_bus && (!pl->sfp_behind_mux || pl->sfp_selected)) {
+ 		if (kset->base.autoneg == AUTONEG_ENABLE)
+ 			config.interface =
+ 				phylink_sfp_select_interface(pl,
+@@ -4302,6 +4304,11 @@ static int phylink_sfp_config_optical(st
+ 	return 0;
+ }
+ 
++/* Called from SFP socket callbacks with the SFP state machine lock held.
++ * The mux ->update() hook must therefore only schedule a route change: a
++ * synchronous select/deselect would re-enter the SFP via
++ * sfp_upstream_start()/sfp_upstream_stop() and deadlock on that lock.
++ */
+ static void phylink_sfp_set_present(struct phylink *pl, bool present)
+ {
+ 	pl->sfp_mod_present = present;
+@@ -4309,21 +4316,28 @@ static void phylink_sfp_set_present(stru
+ 		phy_mux_port_set_available(pl->mux_sfp_port, present);
+ }
+ 
+-static int phylink_sfp_module_insert(void *upstream,
+-				     const struct sfp_eeprom_id *id)
++static void phylink_sfp_cache_caps(struct phylink *pl)
+ {
+ 	const struct sfp_module_caps *caps;
+-	struct phylink *pl = upstream;
+-	int ret;
+-
+-	ASSERT_RTNL();
+ 
+ 	caps = sfp_get_module_caps(pl->sfp_bus);
+ 	phy_interface_copy(pl->sfp_interfaces, caps->interfaces);
+ 	linkmode_copy(pl->sfp_support, caps->link_modes);
+ 	pl->sfp_may_have_phy = caps->may_have_phy;
+ 	pl->sfp_port = caps->port;
++}
++
++static int phylink_sfp_module_insert(void *upstream,
++				     const struct sfp_eeprom_id *id)
++{
++	struct phylink *pl = upstream;
++	int ret;
++
++	ASSERT_RTNL();
++	phylink_sfp_cache_caps(pl);
+ 	phylink_sfp_set_present(pl, true);
++	if (pl->sfp_behind_mux && !pl->sfp_selected)
++		return 0;
+ 
+ 	/* If this module may have a PHY connecting later, defer until later */
+ 	if (pl->sfp_may_have_phy)
+@@ -4398,6 +4412,10 @@ static int phylink_sfp_module_start(void
+ 	struct phylink *pl = upstream;
+ 	int ret;
+ 
++	/* The socket is only started once selected; parked starts are bugs. */
++	if (WARN_ON_ONCE(pl->sfp_behind_mux && !pl->sfp_selected))
++		return -EBUSY;
++
+ 	/* If this SFP module has a PHY, start the PHY now. */
+ 	if (pl->phydev) {
+ 		phy_start(pl->phydev);
+@@ -4425,6 +4443,9 @@ static void phylink_sfp_module_stop(void
+ {
+ 	struct phylink *pl = upstream;
+ 
++	if (pl->sfp_behind_mux && !pl->sfp_selected)
++		return;
++
+ 	/* If this SFP module has a PHY, stop it. */
+ 	if (pl->phydev)
+ 		phy_stop(pl->phydev);
+@@ -4460,6 +4481,10 @@ static int phylink_sfp_connect_phy(void
+ {
+ 	struct phylink *pl = upstream;
+ 
++	/* PHY probing requires a started socket, see phylink_sfp_module_start */
++	if (WARN_ON_ONCE(pl->sfp_behind_mux && !pl->sfp_selected))
++		return -EBUSY;
++
+ 	if (!phy->drv) {
+ 		phylink_err(pl, "PHY %s (id 0x%.8lx) has no driver loaded\n",
+ 			    phydev_name(phy), (unsigned long)phy->phy_id);
+@@ -4487,7 +4512,10 @@ static int phylink_sfp_connect_phy(void
+ static void phylink_sfp_disconnect_phy(void *upstream,
+ 				       struct phy_device *phydev)
+ {
+-	phylink_disconnect_current_phy(upstream);
++	struct phylink *pl = upstream;
++
++	if (pl->phydev == phydev)
++		phylink_disconnect_current_phy(pl);
+ }
+ 
+ static void phylink_mux_attach(struct phy_mux *mux, void *priv)
+@@ -4512,7 +4540,22 @@ static int phylink_mux_select(struct phy
+ 		if (!pl->sfp_bus)
+ 			return -ENODEV;
+ 
+-		pl->sfp_selected = true;
++		WRITE_ONCE(pl->sfp_selected, true);
++		if (pl->sfp_behind_mux) {
++			/* Insert can precede selection. Re-read cached caps; a
++			 * previous module PHY may have cleared sfp_interfaces.
++			 */
++			if (pl->sfp_mod_present) {
++				phylink_sfp_cache_caps(pl);
++				ret = pl->sfp_may_have_phy ? 0 :
++					phylink_sfp_config_optical(pl);
++				if (ret) {
++					WRITE_ONCE(pl->sfp_selected, false);
++					return ret;
++				}
++			}
++			sfp_upstream_start(pl->sfp_bus);
++		}
+ 		if (pl->sfp_link_down)
+ 			phylink_run_resolve_and_disable(pl, PHYLINK_DISABLE_LINK);
+ 		else
+@@ -4551,8 +4594,13 @@ static void phylink_mux_deselect(struct
+ 	struct phylink *pl = priv;
+ 	struct phy_device *phy;
+ 
+-	if (port->type == PHY_MUX_PORT_SFP)
+-		pl->sfp_selected = false;
++	if (port->type == PHY_MUX_PORT_SFP) {
++		if (pl->sfp_behind_mux && pl->sfp_selected) {
++			sfp_upstream_stop(pl->sfp_bus);
++			pl->sfp_link_down = true;
++		}
++		WRITE_ONCE(pl->sfp_selected, false);
++	}
+ 
+ 	if (port->type != PHY_MUX_PORT_PHY || pl->phydev != port->phydev)
+ 		return;
