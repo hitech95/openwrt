@@ -1,0 +1,22 @@
+Subject: [PATCH OpenWrt] net: phylink: reuse PHY-less SFP topology port on restart
+
+The PHY-less SFP module topology port represents an inserted module, not a
+single SFP upstream start. Keep the existing port when the netdev is stopped
+and started with the module still present. Module removal continues to delete
+the port.
+
+Without this guard, repeated starts allocate a second port and overwrite
+pl->mod_port, leaking the earlier topology entry until netdev teardown.
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -4236,6 +4236,9 @@ static int phylink_add_sfp_mod_port(stru
+ 	if (!pl->sfp_cage_port)
+ 		return 0;
+ 
++	if (pl->mod_port)
++		return 0;
++
+ 	port = phy_port_alloc();
+ 	if (!port)
+ 		return -ENOMEM;
