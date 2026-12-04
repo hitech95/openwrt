@@ -1,0 +1,258 @@
+Subject: [PATCH 1/3] net: phy_mux: add provider operation hooks
+
+Keep the generic MII mux framework limited to port attachment, active-port
+tracking and availability. Let the mux implementation own route selection
+policy and private status. Expose a callback interface for provider update
+and attach validation, plus queries for the attached netdev and an active
+port request. No LOS/carrier cache or preferred-port policy is added here.
+
+
+--- a/drivers/net/phy/phy_mux.c
++++ b/drivers/net/phy/phy_mux.c
+@@ -9,7 +9,6 @@
+ #include <linux/property.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+-#include <linux/workqueue.h>
+ #include <linux/xarray.h>
+ 
+ static LIST_HEAD(phy_muxes);
+@@ -34,15 +33,11 @@ struct phy_mux {
+ 	int max_n_ports;
+ 
+ 	struct phy_mux_port *current_port;
+-	struct work_struct state_work;
++	const struct phy_mux_driver_ops *ops;
++	void *drvdata;
+ 	enum phy_mux_state state;
+ };
+ 
+-static void phy_mux_trigger(struct phy_mux *mux)
+-{
+-	queue_work(system_freezable_power_efficient_wq, &mux->state_work);
+-}
+-
+ static void phy_mux_port_deselect(struct phy_mux_port *port)
+ {
+ 	if (port->ops && port->ops->deselect)
+@@ -129,39 +124,22 @@ static const struct phy_mux_port_ops phy
+ 	.deselect = phy_mux_phy_power_down,
+ };
+ 
+-static struct phy_mux_port *phy_mux_choose_port(struct phy_mux *mux)
++/* The port and netdev are borrowed; use only under RTNL. */
++struct net_device *phy_mux_netdev(struct phy_mux *mux)
+ {
+-	struct phy_mux_port *port;
+-	unsigned long id;
+-
+-	xa_for_each(&mux->ports, id, port)
+-		if (port->has_precedence && port->available)
+-			return port;
+-
+-	xa_for_each(&mux->ports, id, port)
+-		if (port->available)
+-			return port;
+-
+-	return NULL;
++	ASSERT_RTNL();
++	return mux->netdev;
+ }
++EXPORT_SYMBOL_GPL(phy_mux_netdev);
+ 
+-static void phy_mux_state_machine(struct work_struct *work)
++int phy_mux_activate(struct phy_mux_port *port)
+ {
+-	struct phy_mux *mux = container_of(work, struct phy_mux, state_work);
+-
+-	rtnl_lock();
+-
+-	switch (mux->state) {
+-	case PHY_MUX_STOPPED:
+-		break;
+-
+-	case PHY_MUX_STARTED:
+-		phy_mux_select(mux, phy_mux_choose_port(mux));
+-		break;
+-	}
+-
+-	rtnl_unlock();
++	ASSERT_RTNL();
++	if (port->mux->state != PHY_MUX_STARTED)
++		return -ENETDOWN;
++	return phy_mux_select(port->mux, port);
+ }
++EXPORT_SYMBOL_GPL(phy_mux_activate);
+ 
+ /**
+  * phy_mux_port_set_available() - Report whether a port has a medium to use
+@@ -182,12 +160,8 @@ void phy_mux_port_set_available(struct p
+ 
+ 	port->available = available;
+ 
+-	if (available && mux->state == PHY_MUX_STARTED) {
+-		phy_mux_select(mux, phy_mux_choose_port(mux));
+-		return;
+-	}
++	mux->ops->update(mux->drvdata);
+ 
+-	phy_mux_trigger(mux);
+ }
+ EXPORT_SYMBOL_GPL(phy_mux_port_set_available);
+ 
+@@ -305,6 +279,11 @@ static int phy_mux_attach(struct phy_mux
+ 
+ 	if (mux->netdev)
+ 		return -EBUSY;
++	if (mux->ops->prepare_attach) {
++		ret = mux->ops->prepare_attach(mux->drvdata);
++		if (ret)
++			return ret;
++	}
+ 
+ 	xa_for_each(&mux->ports, id, port) {
+ 		if (port->type != PHY_MUX_PORT_PHY)
+@@ -438,7 +417,7 @@ EXPORT_SYMBOL_GPL(phy_mux_set_mac_manage
+ void phy_mux_start(struct phy_mux *mux)
+ {
+ 	mux->state = PHY_MUX_STARTED;
+-	phy_mux_trigger(mux);
++	mux->ops->update(mux->drvdata);
+ }
+ EXPORT_SYMBOL_GPL(phy_mux_start);
+ 
+@@ -455,30 +434,35 @@ void phy_mux_stop(struct phy_mux *mux)
+ 
+ 	mux->state = PHY_MUX_STOPPED;
+ 	phy_mux_select(mux, NULL);
+-
+-	cancel_work(&mux->state_work);
+ }
+ EXPORT_SYMBOL_GPL(phy_mux_stop);
+ 
+ /**
+  * phy_mux_alloc() - Allocate a mux
+  * @dev: The mux device
++ * @ops: Driver callbacks, valid until the mux is freed
++ * @drvdata: Driver-owned callback context
+  * @max_n_ports: How many ports the mux accepts
+  *
+  * The mux is freed with phy_mux_free().
+  *
+  * Returns: the mux, or an ERR_PTR.
+  */
+-struct phy_mux *phy_mux_alloc(struct device *dev, int max_n_ports)
++struct phy_mux *phy_mux_alloc(struct device *dev, int max_n_ports,
++			      const struct phy_mux_driver_ops *ops, void *drvdata)
+ {
+ 	struct phy_mux *mux;
+ 
++	if (!ops || !ops->update)
++		return ERR_PTR(-EINVAL);
++
+ 	mux = kzalloc_obj(*mux);
+ 	if (!mux)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	xa_init_flags(&mux->ports, XA_FLAGS_ALLOC1);
+-	INIT_WORK(&mux->state_work, phy_mux_state_machine);
++	mux->ops = ops;
++	mux->drvdata = drvdata;
+ 
+ 	mux->dev = dev;
+ 	mux->max_n_ports = max_n_ports;
+@@ -532,7 +516,7 @@ static int phy_mux_register_port(struct
+ static int phy_mux_add_sfp_port(struct phy_mux *mux,
+ 				struct fwnode_handle *child,
+ 				int (*init_port)(struct phy_mux_port *port,
+-						 struct fwnode_handle *child))
++						 struct fwnode_handle *child, void *data))
+ {
+ 	struct phy_mux_port *port;
+ 	int ret;
+@@ -549,7 +533,7 @@ static int phy_mux_add_sfp_port(struct p
+ 	port->mux = mux;
+ 
+ 	if (init_port) {
+-		ret = init_port(port, child);
++		ret = init_port(port, child, mux->drvdata);
+ 		if (ret) {
+ 			phy_mux_port_destroy(port);
+ 			return ret;
+@@ -581,7 +565,7 @@ static int phy_mux_add_sfp_port(struct p
+ int phy_mux_fwnode_add_ports(struct phy_mux *mux,
+ 			     const struct fwnode_handle *fwnode,
+ 			     int (*init_port)(struct phy_mux_port *port,
+-					      struct fwnode_handle *child))
++					      struct fwnode_handle *child, void *data))
+ {
+ 	struct fwnode_handle *child, *phy_fwnode;
+ 	struct phy_mux_port *port;
+@@ -622,7 +606,7 @@ int phy_mux_fwnode_add_ports(struct phy_
+ 		port->interface = ret;
+ 
+ 		if (init_port) {
+-			ret = init_port(port, child);
++			ret = init_port(port, child, mux->drvdata);
+ 			if (ret) {
+ 				phy_mux_port_destroy(port);
+ 				goto err;
+@@ -687,8 +671,6 @@ void phy_mux_free(struct phy_mux *mux)
+ 	struct phy_mux_port *port;
+ 	unsigned long id;
+ 
+-	disable_work_sync(&mux->state_work);
+-
+ 	xa_for_each(&mux->ports, id, port)
+ 		phy_mux_port_destroy(port);
+ 
+--- a/include/linux/phy_mux.h
++++ b/include/linux/phy_mux.h
+@@ -37,8 +37,7 @@ enum phy_mux_port_type {
+  * @ops: How to drive that port
+  * @interface: The MII mode the link runs in when this port is selected
+  * @available: The port can be used (e.g. an SFP module is plugged)
+- * @has_precedence: The port is selected as soon as it is available, whatever
+- *		  the other ports do.
++ * @drvdata: Optional port driver data; owned and released by the driver.
+  * @attached: For PHY_MUX_PORT_PHY, the PHY is attached to the mux's netdev
+  * @selected: The port currently drives the MII
+  */
+@@ -52,8 +51,8 @@ struct phy_mux_port {
+ 	const struct phy_mux_port_ops *ops;
+ 	phy_interface_t interface;
+ 
++	void *drvdata;
+ 	bool available;
+-	bool has_precedence;
+ 	bool attached;
+ 	bool selected;
+ };
+@@ -77,13 +76,25 @@ struct phy_mux_parent_ops {
+ 	void (*detach)(struct phy_mux *mux, void *priv);
+ };
+ 
++/* Called under RTNL. update() reports start or changed availability;
++ * schedule work if selection could reenter the socket/parent. The driver
++ * must quiesce its work before freeing its mux or per-port data.
++ */
++struct phy_mux_driver_ops {
++	void (*update)(void *priv);
++	int (*prepare_attach)(void *priv);
++};
++
+ #if IS_ENABLED(CONFIG_PHY_MUX)
+ 
+-struct phy_mux *phy_mux_alloc(struct device *dev, int max_n_ports);
++struct phy_mux *phy_mux_alloc(struct device *dev, int max_n_ports,
++			      const struct phy_mux_driver_ops *ops, void *drvdata);
++struct net_device *phy_mux_netdev(struct phy_mux *mux);
++int phy_mux_activate(struct phy_mux_port *port);
+ int phy_mux_fwnode_add_ports(struct phy_mux *mux,
+ 			     const struct fwnode_handle *fwnode,
+ 			     int (*init_port)(struct phy_mux_port *port,
+-					      struct fwnode_handle *child));
++					      struct fwnode_handle *child, void *data));
+ int phy_mux_register(struct phy_mux *mux);
+ void phy_mux_unregister(struct phy_mux *mux);
+ void phy_mux_free(struct phy_mux *mux);
