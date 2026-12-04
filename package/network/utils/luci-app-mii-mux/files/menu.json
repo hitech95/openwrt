@@ -1,0 +1,8 @@
+{
+  "admin/network/mii-mux": {
+    "title": "MII multiplexers",
+    "order": 45,
+    "action": { "type": "view", "path": "network/mii-mux" },
+    "depends": { "acl": ["mii-mux"] }
+  }
+}
