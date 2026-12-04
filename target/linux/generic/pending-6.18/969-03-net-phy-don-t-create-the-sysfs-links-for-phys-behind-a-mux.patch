@@ -1,0 +1,54 @@
+From: Maxime Chevallier <maxime.chevallier@bootlin.com>
+Date: Fri,  4 Dec 2026 12:06:12 +0100
+Subject: [PATCH net-next 03/12] net: phy: Don't create the sysfs links for PHYs behind a mux
+Message-ID: <20261204110622.1106492-4-maxime.chevallier@bootlin.com>
+Link: https://lore.kernel.org/netdev/20261204110622.1106492-4-maxime.chevallier@bootlin.com/
+
+The phy_mux framework allows attaching multiple PHYs to the same netdev,
+one of them being actively used at any given time.
+
+Attached phys create sysfs links in the netdev entry, pointing to the
+PHY. We can't have two of them (otherwise they'd overwrite one another),
+so let's just not create these. PHYs are still visible through the
+phy_link_topology API.
+
+Signed-off-by: Maxime Chevallier <maxime.chevallier@bootlin.com>
+---
+--- a/drivers/net/phy/phy_device.c
++++ b/drivers/net/phy/phy_device.c
+@@ -1978,7 +1978,8 @@ int phy_attach_direct(struct net_device
+ 	 */
+ 	phydev->sysfs_links = false;
+ 
+-	phy_sysfs_create_links(phydev);
++	if (!phydev->mux_port)
++		phy_sysfs_create_links(phydev);
+ 
+ 	if (!phydev->attached_dev) {
+ 		err = sysfs_create_file(&phydev->mdio.dev.kobj,
+--- a/include/linux/phy.h
++++ b/include/linux/phy.h
+@@ -328,6 +328,7 @@ static inline long rgmii_clock(int speed
+ struct device;
+ struct kernel_hwtstamp_config;
+ struct phylink;
++struct phy_mux_port;
+ struct phy_port;
+ struct sfp_bus;
+ struct sfp_upstream_ops;
+@@ -589,6 +590,7 @@ struct macsec_ops;
+  * @phylink: Pointer to phylink instance for this PHY
+  * @sfp_bus_attached: Flag indicating whether the SFP bus has been attached
+  * @sfp_bus: SFP bus attached to this PHY's fiber port
++ * @mux_port: Multiplexer port this PHY sits behind, if any
+  * @attached_dev: The attached enet driver's device instance ptr
+  * @adjust_link: Callback for the enet controller to respond to changes: in the
+  *               link state.
+@@ -776,6 +778,7 @@ struct phy_device {
+ 	/* This may be modified under the rtnl lock */
+ 	bool sfp_bus_attached;
+ 	struct sfp_bus *sfp_bus;
++	struct phy_mux_port *mux_port;
+ 	struct phylink *phylink;
+ 	struct net_device *attached_dev;
+ 	struct mii_timestamper *mii_ts;
