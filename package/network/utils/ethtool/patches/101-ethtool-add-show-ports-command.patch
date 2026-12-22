@@ -1,0 +1,244 @@
+Introduce the "--show-ports <dev>" command to list an interface's ports
+using the ETHTOOL_MSG_PORT_GET netlink command.
+
+It shows the supported linkmodes, interfaces, type and upstream info,
+using either plain text or JSON mode.
+
+Add a small manpage alongside it.
+
+Signed-off-by: Maxime Chevallier <maxime.chevallier@bootlin.com>
+---
+ Makefile.am      |   1 +
+ ethtool.8.in     |  30 +++++++++++
+ ethtool.c        |   6 +++
+ netlink/extapi.h |   2 +
+ netlink/port.c   | 134 +++++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 173 insertions(+)
+ create mode 100644 netlink/port.c
+
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -56,6 +56,7 @@ ethtool_SOURCES += \
+ 		  netlink/phy.c \
+ 		  netlink/tsconfig.c \
+ 		  netlink/mse.c \
++		  netlink/port.c \
+ 		  uapi/linux/const.h uapi/linux/ethtool.h \
+ 		  uapi/linux/ethtool_netlink.h \
+ 		  uapi/linux/ethtool_netlink_generated.h \
+--- a/ethtool.8.in
++++ b/ethtool.8.in
+@@ -594,6 +594,9 @@ ethtool \- query or control network driv
+ .HP
+ .B ethtool \-\-show\-phys
+ .I devname
++.HP
++.B ethtool \-\-show\-ports
++.I devname
+ .
+ .\" Adjust lines (i.e. full justification) and hyphenate.
+ .ad
+@@ -2149,6 +2152,33 @@ If the PHY's upstream_type is
+ .B upstream_sfp_name
+ If the PHY is within an SFP/SFF module, this field contains the name of the
+ upstream SFP bus.
++.RE
++.TP
++.B \-\-show\-ports
++Show the ports of an interface, that is the physical connection points through
++which it can be linked to a medium, such as an RJ45 connector or an SFP cage.
++.RS 4
++.TP
++.B port\-id
++The port's identifier, unique within the network interface.
++.TP
++.B type \ mdi | sfp
++The nature of the port.
++.B mdi
++ports connect directly to a medium.
++.B sfp
++ports are either an SFP cage, or a port provided by the module sitting in a
++cage.
++.TP
++.B supported\-link\-modes
++The link modes this port can operate at. Not reported for SFP cages.
++.TP
++.B supported\-interfaces
++For SFP cages, the MII interfaces that can be used towards the module.
++.TP
++.B upstream\-port
++If any, the port\-id of the port that feeds into this one, such as the cage a
++module sits in.
+ 
+ .SH BUGS
+ Not supported (in part or whole) on all network drivers.
+--- a/ethtool.c
++++ b/ethtool.c
+@@ -6515,6 +6515,12 @@ static const struct option args[] = {
+ 		.help	= "Show Mean Square Error (MSE) diagnostics",
+ 	},
+ 	{
++		.opts	= "--show-ports",
++		.json	= true,
++		.nlfunc	= nl_get_port,
++		.help	= "List ports"
++	},
++	{
+ 		.opts	= "-h|--help",
+ 		.no_dev	= true,
+ 		.func	= show_usage,
+--- a/netlink/extapi.h
++++ b/netlink/extapi.h
+@@ -60,6 +60,7 @@ int nl_spse(struct cmd_context *ctx);
+ int nl_flash_module_fw(struct cmd_context *ctx);
+ int nl_get_phy(struct cmd_context *ctx);
+ int nl_gmse(struct cmd_context *ctx);
++int nl_get_port(struct cmd_context *ctx);
+ 
+ void nl_monitor_usage(void);
+ 
+@@ -140,6 +141,7 @@ nl_get_eeprom_page(struct cmd_context *c
+ #define nl_flash_module_fw	NULL
+ #define nl_get_phy		NULL
+ #define nl_gmse			NULL
++#define nl_get_port		NULL
+ 
+ #endif /* ETHTOOL_ENABLE_NETLINK */
+ 
+--- /dev/null
++++ b/netlink/port.c
+@@ -0,0 +1,134 @@
++/*
++ * port.c - List the ports of an interface and their parameters
++ *
++ * Implementation of "ethtool --show-ports <dev>"
++ */
++
++#include <errno.h>
++#include <inttypes.h>
++#include <string.h>
++#include <stdio.h>
++
++#include "../internal.h"
++#include "../common.h"
++#include "netlink.h"
++#include "bitset.h"
++
++/* PORT_GET */
++
++static const char *port_type_str(uint32_t port_type)
++{
++	switch (port_type) {
++	case ETHTOOL_PORT_TYPE_MDI: return "mdi";
++	case ETHTOOL_PORT_TYPE_SFP: return "sfp";
++	default: return "unknown";
++	}
++}
++
++static void port_interfaces_walk_cb(unsigned int idx __maybe_unused,
++				    const char *name, bool val, void *data)
++{
++	bool *first = data;
++
++	if (!val)
++		return;
++
++	if (!is_json_context() && !*first)
++		putchar(' ');
++	*first = false;
++
++	print_string(PRINT_ANY, NULL, "%s", name);
++}
++
++static int port_dump_interfaces(const struct nlattr *bitset)
++{
++	bool first = true;
++	int ret;
++
++	open_json_array("supported-interfaces", "");
++	if (!is_json_context())
++		printf("\tSupported MII interfaces: ");
++	ret = walk_bitset(bitset, NULL, port_interfaces_walk_cb, &first);
++	close_json_array("\n");
++
++	return ret;
++}
++
++static int port_reply_cb(const struct nlmsghdr *nlhdr, void *data)
++{
++	const struct nlattr *tb[ETHTOOL_A_PORT_MAX + 1] = {};
++	struct nl_context *nlctx = data;
++	DECLARE_ATTR_TB_INFO(tb);
++	uint32_t port_type;
++	int ret;
++
++	ret = mnl_attr_parse(nlhdr, GENL_HDRLEN, attr_cb, &tb_info);
++	if (ret < 0)
++		return MNL_CB_OK;
++	nlctx->devname = get_dev_name(tb[ETHTOOL_A_PORT_HEADER]);
++	if (!dev_ok(nlctx))
++		return MNL_CB_OK;
++
++	print_nl();
++
++	open_json_object(NULL);
++
++	print_string(PRINT_ANY, "ifname", "Port for %s:\n", nlctx->devname);
++
++	show_u32("port-id", "\tPort id: ", tb[ETHTOOL_A_PORT_ID]);
++
++	if (tb[ETHTOOL_A_PORT_TYPE]) {
++		port_type = mnl_attr_get_u32(tb[ETHTOOL_A_PORT_TYPE]);
++		print_string(PRINT_ANY, "type", "\tPort type: %s\n",
++			     port_type_str(port_type));
++	}
++
++	if (tb[ETHTOOL_A_PORT_SUPPORTED_MODES]) {
++		ret = dump_link_modes(nlctx, tb[ETHTOOL_A_PORT_SUPPORTED_MODES],
++				      false, LM_CLASS_REAL,
++				      "Supported link modes:  ", NULL, "\n",
++				      "Not reported", "supported-link-modes");
++		if (ret < 0)
++			goto out;
++	}
++
++	if (tb[ETHTOOL_A_PORT_SUPPORTED_INTERFACES]) {
++		ret = port_dump_interfaces(tb[ETHTOOL_A_PORT_SUPPORTED_INTERFACES]);
++		if (ret < 0)
++			goto out;
++	}
++
++	if (tb[ETHTOOL_A_PORT_UPSTREAM_PORT])
++		show_u32("upstream-port", "\tUpstream port id: ",
++			 tb[ETHTOOL_A_PORT_UPSTREAM_PORT]);
++
++out:
++	close_json_object();
++
++	return MNL_CB_OK;
++}
++
++int nl_get_port(struct cmd_context *ctx)
++{
++	struct nl_context *nlctx = ctx->nlctx;
++	struct nl_socket *nlsk = nlctx->ethnl_socket;
++	int ret;
++
++	if (netlink_cmd_check(ctx, ETHTOOL_MSG_PORT_GET, true))
++		return -EOPNOTSUPP;
++	if (ctx->argc > 0) {
++		fprintf(stderr, "ethtool: unexpected parameter '%s'\n",
++			*ctx->argp);
++		return 1;
++	}
++
++	ret = nlsock_prep_filtered_dump_request(nlsk, ETHTOOL_MSG_PORT_GET,
++						ETHTOOL_A_PORT_HEADER, 0);
++	if (ret)
++		return ret;
++
++	new_json_obj(ctx->json);
++	ret = nlsock_send_get_request(nlsk, port_reply_cb);
++	delete_json_obj();
++	return ret;
++}
