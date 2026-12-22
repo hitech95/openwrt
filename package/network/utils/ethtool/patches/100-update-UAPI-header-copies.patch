@@ -1,0 +1,138 @@
+Update to kernel commit d6816d9a93b6.
+
+Signed-off-by: Maxime Chevallier <maxime.chevallier@bootlin.com>
+---
+ uapi/linux/ethtool.h                   |  2 ++
+ uapi/linux/ethtool_netlink_generated.h | 22 ++++++++++++++++++++++
+ uapi/linux/if_addr.h                   |  1 +
+ uapi/linux/if_link.h                   |  1 +
+ uapi/linux/netlink.h                   | 14 ++++++++++++++
+ 5 files changed, 40 insertions(+)
+
+--- a/uapi/linux/ethtool.h
++++ b/uapi/linux/ethtool.h
+@@ -685,6 +685,7 @@ enum ethtool_link_ext_substate_module {
+  * @ETH_SS_STATS_RMON: names of RMON statistics
+  * @ETH_SS_STATS_PHY: names of PHY(dev) statistics
+  * @ETH_SS_TS_FLAGS: hardware timestamping flags
++ * @ETH_SS_PHY_INTERFACES: names of MAC to PHY interfaces
+  *
+  * @ETH_SS_COUNT: number of defined string sets
+  */
+@@ -712,6 +713,7 @@ enum ethtool_stringset {
+ 	ETH_SS_STATS_RMON,
+ 	ETH_SS_STATS_PHY,
+ 	ETH_SS_TS_FLAGS,
++	ETH_SS_PHY_INTERFACES,
+ 
+ 	/* add new constants above here */
+ 	ETH_SS_COUNT
+--- a/uapi/linux/ethtool_netlink_generated.h
++++ b/uapi/linux/ethtool_netlink_generated.h
+@@ -78,6 +78,14 @@ enum ethtool_pse_event {
+ 	ETHTOOL_PSE_EVENT_SW_PW_CONTROL_ERROR = 64,
+ };
+ 
++/*
++ * type of physical connector
++ */
++enum ethtool_port_type {
++	ETHTOOL_PORT_TYPE_MDI,
++	ETHTOOL_PORT_TYPE_SFP,
++};
++
+ enum {
+ 	ETHTOOL_A_HEADER_UNSPEC,
+ 	ETHTOOL_A_HEADER_DEV_INDEX,
+@@ -841,6 +849,18 @@ enum {
+ };
+ 
+ enum {
++	ETHTOOL_A_PORT_HEADER = 1,
++	ETHTOOL_A_PORT_ID,
++	ETHTOOL_A_PORT_SUPPORTED_MODES,
++	ETHTOOL_A_PORT_SUPPORTED_INTERFACES,
++	ETHTOOL_A_PORT_TYPE,
++	ETHTOOL_A_PORT_UPSTREAM_PORT,
++
++	__ETHTOOL_A_PORT_CNT,
++	ETHTOOL_A_PORT_MAX = (__ETHTOOL_A_PORT_CNT - 1)
++};
++
++enum {
+ 	ETHTOOL_MSG_USER_NONE = 0,
+ 	ETHTOOL_MSG_STRSET_GET = 1,
+ 	ETHTOOL_MSG_LINKINFO_GET,
+@@ -893,6 +913,7 @@ enum {
+ 	ETHTOOL_MSG_RSS_CREATE_ACT,
+ 	ETHTOOL_MSG_RSS_DELETE_ACT,
+ 	ETHTOOL_MSG_MSE_GET,
++	ETHTOOL_MSG_PORT_GET,
+ 
+ 	__ETHTOOL_MSG_USER_CNT,
+ 	ETHTOOL_MSG_USER_MAX = (__ETHTOOL_MSG_USER_CNT - 1)
+@@ -954,6 +975,7 @@ enum {
+ 	ETHTOOL_MSG_RSS_CREATE_NTF,
+ 	ETHTOOL_MSG_RSS_DELETE_NTF,
+ 	ETHTOOL_MSG_MSE_GET_REPLY,
++	ETHTOOL_MSG_PORT_GET_REPLY,
+ 
+ 	__ETHTOOL_MSG_KERNEL_CNT,
+ 	ETHTOOL_MSG_KERNEL_MAX = (__ETHTOOL_MSG_KERNEL_CNT - 1)
+--- a/uapi/linux/if_addr.h
++++ b/uapi/linux/if_addr.h
+@@ -56,6 +56,7 @@ enum {
+ #define IFA_F_NOPREFIXROUTE	0x200
+ #define IFA_F_MCAUTOJOIN	0x400
+ #define IFA_F_STABLE_PRIVACY	0x800
++#define IFA_F_GLOBAL		0x1000
+ 
+ struct ifa_cacheinfo {
+ 	__u32	ifa_prefered;
+--- a/uapi/linux/if_link.h
++++ b/uapi/linux/if_link.h
+@@ -381,6 +381,7 @@ enum {
+ 	IFLA_NETNS_IMMUTABLE,
+ 	IFLA_HEADROOM,
+ 	IFLA_TAILROOM,
++	IFLA_PACING_OFFLOAD,
+ 	__IFLA_MAX
+ };
+ 
+--- a/uapi/linux/netlink.h
++++ b/uapi/linux/netlink.h
+@@ -326,6 +326,17 @@ enum netlink_attribute_type {
+ };
+ 
+ /**
++ * enum netlink_policy_byte_order - byte order of an integer attribute
++ * @NL_POLICY_BYTE_ORDER_BIG_ENDIAN: big endian (network byte order)
++ *
++ * Zero is left unassigned so that it keeps meaning host byte order,
++ * which is also what a missing byte order means.
++ */
++enum netlink_policy_byte_order {
++	NL_POLICY_BYTE_ORDER_BIG_ENDIAN = 1,
++};
++
++/**
+  * enum netlink_policy_type_attr - policy type attributes
+  * @NL_POLICY_TYPE_ATTR_UNSPEC: unused
+  * @NL_POLICY_TYPE_ATTR_TYPE: type of the attribute,
+@@ -352,6 +363,8 @@ enum netlink_attribute_type {
+  *	bitfield32 type (U32)
+  * @NL_POLICY_TYPE_ATTR_MASK: mask of valid bits for unsigned integers (U64)
+  * @NL_POLICY_TYPE_ATTR_PAD: pad attribute for 64-bit alignment
++ * @NL_POLICY_TYPE_ATTR_BYTE_ORDER: byte order of an integer attribute,
++ *	&enum netlink_policy_byte_order, absent if host byte order (U32)
+  *
+  * @__NL_POLICY_TYPE_ATTR_MAX: number of attributes
+  * @NL_POLICY_TYPE_ATTR_MAX: highest attribute number
+@@ -370,6 +383,7 @@ enum netlink_policy_type_attr {
+ 	NL_POLICY_TYPE_ATTR_BITFIELD32_MASK,
+ 	NL_POLICY_TYPE_ATTR_PAD,
+ 	NL_POLICY_TYPE_ATTR_MASK,
++	NL_POLICY_TYPE_ATTR_BYTE_ORDER,
+ 
+ 	/* keep last */
+ 	__NL_POLICY_TYPE_ATTR_MAX,
