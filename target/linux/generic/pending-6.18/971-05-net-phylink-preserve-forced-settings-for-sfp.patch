@@ -1,0 +1,141 @@
+Subject: [PATCH] net: phylink: preserve forced settings for an SFP behind a mux
+
+An SFP behind a mux is configured while its route is parked, or while a
+PHY port of the same mux owns the MAC. netifd applies ethtool settings
+before bringing the netdev up, i.e. before the mux selects the SFP, so a
+forced speed request either goes to phylib (PHY port attached) or is
+validated against the wrong port. pl->link_config is shared with the PHY
+port and does not reliably carry the request either: on boot this left
+an SFP configured as 1000BASE-X/autoneg-off running 2500BASE-X, and the
+link never came up until netifd re-applied the settings.
+
+Remember the requested autoneg/speed/duplex for the SFP in its own state
+whenever it cannot be applied immediately, and keep it in sync on
+successful updates while the SFP is active. When the SFP is (re)selected,
+constrain the optical configuration to that request and select the host
+interface for the forced speed. Fall back to the module-preferred
+behaviour if autoneg was requested or the forced speed is unsupported.
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -108,6 +108,13 @@ struct phylink {
+ 	bool sfp_behind_mux;
+ 	bool sfp_selected;
+ 	bool sfp_link_down;
++	/* ethtool request for an SFP behind a mux, kept across PHY port use */
++	struct {
++		bool valid;
++		u8 autoneg;
++		int speed;
++		int duplex;
++	} sfp_req;
+ 	DECLARE_PHY_INTERFACE_MASK(sfp_interfaces);
+ 	__ETHTOOL_DECLARE_LINK_MODE_MASK(sfp_support);
+ 	u8 sfp_port;
+@@ -3425,6 +3432,19 @@ static bool phylink_validate_pcs_inband_
+ 	return !!(inband & mask);
+ }
+ 
++static void phylink_sfp_save_req(struct phylink *pl,
++				 const struct ethtool_link_ksettings *kset)
++{
++	if (kset->base.autoneg != AUTONEG_ENABLE &&
++	    kset->base.autoneg != AUTONEG_DISABLE)
++		return;
++
++	pl->sfp_req.autoneg = kset->base.autoneg;
++	pl->sfp_req.speed = kset->base.speed;
++	pl->sfp_req.duplex = kset->base.duplex;
++	pl->sfp_req.valid = true;
++}
++
+ /**
+  * phylink_ethtool_ksettings_set() - set the link settings
+  * @pl: a pointer to a &struct phylink returned from phylink_create()
+@@ -3439,6 +3459,13 @@ int phylink_ethtool_ksettings_set(struct
+ 
+ 	ASSERT_RTNL();
+ 
++	/* While the SFP behind a mux is parked, or a mux PHY port owns the
++	 * MAC, the request cannot be validated against the module. Keep it
++	 * and apply it when the SFP route is selected.
++	 */
++	if (pl->sfp_behind_mux && (!pl->sfp_selected || pl->phydev))
++		phylink_sfp_save_req(pl, kset);
++
+ 	if (pl->phydev) {
+ 		struct ethtool_link_ksettings phy_kset = *kset;
+ 
+@@ -3591,6 +3618,9 @@ int phylink_ethtool_ksettings_set(struct
+ 	}
+ 	mutex_unlock(&pl->state_mutex);
+ 
++	if (pl->sfp_behind_mux)
++		phylink_sfp_save_req(pl, kset);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(phylink_ethtool_ksettings_set);
+@@ -4213,9 +4243,11 @@ static int phylink_sfp_config_phy(struct
+ static int phylink_sfp_config_optical(struct phylink *pl)
+ {
+ 	__ETHTOOL_DECLARE_LINK_MODE_MASK(support);
++	const struct link_capabilities *c = NULL;
+ 	struct phylink_link_state config;
+ 	enum inband_type inband_type;
+ 	phy_interface_t interface;
++	bool forced;
+ 	int ret;
+ 
+ 	phylink_dbg(pl, "optical SFP: interfaces=[mac=%*pbl, sfp=%*pbl]\n",
+@@ -4241,6 +4273,13 @@ static int phylink_sfp_config_optical(st
+ 	config.duplex = DUPLEX_UNKNOWN;
+ 	config.pause = MLO_PAUSE_AN;
+ 
++	/* Honour a forced setting requested while the SFP was not routed. */
++	forced = pl->sfp_behind_mux && pl->sfp_req.valid &&
++		 pl->sfp_req.autoneg == AUTONEG_DISABLE;
++	if (forced)
++		linkmode_clear_bit(ETHTOOL_LINK_MODE_Autoneg_BIT,
++				   config.advertising);
++
+ 	/* For all the interfaces that are supported, reduce the sfp_support
+ 	 * mask to only those link modes that can be supported.
+ 	 */
+@@ -4252,7 +4291,26 @@ static int phylink_sfp_config_optical(st
+ 		return ret;
+ 	}
+ 
+-	interface = phylink_choose_sfp_interface(pl, pl->sfp_interfaces);
++	if (forced) {
++		c = phy_caps_lookup(pl->sfp_req.speed, pl->sfp_req.duplex,
++				    pl->sfp_support, true);
++		if (!c)
++			phylink_warn(pl, "forced %s/%s not supported by SFP, using autoneg\n",
++				     phy_speed_to_str(pl->sfp_req.speed),
++				     phy_duplex_to_str(pl->sfp_req.duplex));
++	}
++
++	if (c) {
++		config.speed = c->speed;
++		config.duplex = c->duplex;
++		interface = phylink_sfp_select_interface_speed(pl, c->speed);
++	} else {
++		if (forced)
++			linkmode_set_bit(ETHTOOL_LINK_MODE_Autoneg_BIT,
++					 config.advertising);
++		interface = phylink_choose_sfp_interface(pl,
++							 pl->sfp_interfaces);
++	}
+ 	if (interface == PHY_INTERFACE_MODE_NA) {
+ 		phylink_err(pl, "failed to select SFP interface\n");
+ 		return -EINVAL;
+@@ -4296,6 +4354,8 @@ static int phylink_sfp_config_optical(st
+ 	}
+ 
+ 	pl->link_port = pl->sfp_port;
++	pl->link_config.speed = config.speed;
++	pl->link_config.duplex = config.duplex;
+ 
+ 	phylink_sfp_set_config(pl, pl->sfp_support, &config, false);
+ 
