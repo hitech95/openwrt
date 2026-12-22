@@ -1,0 +1,20 @@
+Subject: [PATCH] net: phylink: log the link mode when a mux selects a PHY
+
+A route change through a MII mux reopens the netdev, so phylink_start()
+logs the mode left behind by the previous port. Selecting an SFP port
+then logs the mode actually applied via phylink_sfp_set_config(), but
+selecting a PHY port did not, leaving e.g. "inband/1000base-x" as the
+last reported mode while the PHY runs in phy/2500base-x. Report it.
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -4640,6 +4640,9 @@ static int phylink_mux_select(struct phy
+ 
+ 	pl->link_config.interface = port->interface;
+ 	pl->req_link_an_mode = pl->cfg_link_an_mode;
++	phylink_info(pl, "switched to %s/%s link mode\n",
++		     phylink_an_mode_str(pl->req_link_an_mode),
++		     phy_modes(pl->link_config.interface));
+ 	phylink_mac_initial_config(pl, false);
+ 	phy_start(phy);
+ 
