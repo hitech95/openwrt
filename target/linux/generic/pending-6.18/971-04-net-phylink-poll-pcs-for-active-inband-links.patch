@@ -1,0 +1,59 @@
+Subject: [PATCH] net: phylink: poll the PCS for the active in-band link
+
+A MAC configured for PHY mode can switch to an in-band SFP behind a
+MII mux. Lynxi requests PCS polling, but the firmware-configured mode
+is still PHY and no timer is armed. If the PCS acquires link after the
+initial resolve, netdev carrier can then remain down indefinitely.
+
+Use the mode that resolve actually consumes, independently of whether
+Base-X autonegotiation is enabled. Stop the old poll before updating
+that mode, synchronously since the timer callback rearms itself. Use
+the same stop condition when removing the active PCS. Fixed-link polling
+continues to own the shared timer in fixed mode.
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -1053,13 +1053,13 @@ exit:
+ 
+ static void phylink_pcs_poll_stop(struct phylink *pl)
+ {
+-	if (pl->cfg_link_an_mode == MLO_AN_INBAND)
+-		timer_delete(&pl->link_poll);
++	if (pl->act_link_an_mode == MLO_AN_INBAND)
++		timer_delete_sync(&pl->link_poll);
+ }
+ 
+ static void phylink_pcs_poll_start(struct phylink *pl)
+ {
+-	if (pl->pcs && pl->pcs->poll && pl->cfg_link_an_mode == MLO_AN_INBAND)
++	if (pl->pcs && pl->pcs->poll && pl->act_link_an_mode == MLO_AN_INBAND)
+ 		mod_timer(&pl->link_poll, jiffies + HZ);
+ }
+ 
+@@ -1371,6 +1371,7 @@ static void phylink_major_config(struct
+ 
+ 	pcs_changed = pl->pcs != pcs;
+ 
++	phylink_pcs_poll_stop(pl);
+ 	phylink_pcs_neg_mode(pl, pcs, state->interface, state->advertising);
+ 
+ 	phylink_dbg(pl, "major config, active %s/%s/%s\n",
+@@ -1378,8 +1379,6 @@ static void phylink_major_config(struct
+ 		    phylink_pcs_mode_str(pl->pcs_neg_mode),
+ 		    phy_modes(state->interface));
+ 
+-	phylink_pcs_poll_stop(pl);
+-
+ 	if (pl->mac_ops->mac_prepare) {
+ 		err = pl->mac_ops->mac_prepare(pl->config, pl->act_link_an_mode,
+ 					       state->interface);
+@@ -2098,8 +2097,7 @@ static void phylink_del_pcs(struct phyli
+ 			phylink_link_down(pl);
+ 			pl->old_link_state = false;
+ 		}
+-		if (pl->cfg_link_an_mode == MLO_AN_INBAND)
+-			timer_delete_sync(&pl->link_poll);
++		phylink_pcs_poll_stop(pl);
+ 		phylink_pcs_disable(pl->pcs);
+ 
+ 		pl->force_major_config = true;
