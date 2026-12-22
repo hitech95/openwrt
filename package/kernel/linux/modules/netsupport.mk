@@ -7,6 +7,17 @@
 
 NETWORK_SUPPORT_MENU:=Network Support
 
+define KernelPackage/mii-mux-controlled
+  SUBMENU:=$(NETWORK_SUPPORT_MENU)
+  TITLE:=Userspace-controlled Ethernet MII selector
+  DEPENDS:=@TARGET_mediatek_filogic +kmod-mux-core +kmod-mux-gpio +kmod-phylink
+  KCONFIG:=CONFIG_PHY_MUX=y CONFIG_MII_MUX_CONTROLLED
+  FILES:=$(LINUX_DIR)/drivers/net/phy/mii_mux_controlled.ko
+  AUTOLOAD:=$(call AutoProbe,mii_mux_controlled)
+endef
+
+$(eval $(call KernelPackage,mii-mux-controlled))
+
 define KernelPackage/atm
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
   TITLE:=ATM support
