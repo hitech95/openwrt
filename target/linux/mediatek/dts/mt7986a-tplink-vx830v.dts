@@ -157,6 +157,31 @@
 		};
 	};
 
+	wan_route: mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		mux-gpios = <&pio 9 GPIO_ACTIVE_HIGH>;
+	};
+
+	wan_coord: wan-coordinator {
+		compatible = "openwrt,mii-mux-controlled";
+		mux-controls = <&wan_route>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			phy-handle = <&phy_wan>;
+			phy-mode = "2500base-x";
+		};
+
+		port@1 {
+			reg = <1>;
+			takes-precedence;
+			sfp = <&sfp_wan>;
+		};
+	};
+
 	sfp_wan: sfp@0 {
 		compatible = "sff,sfp";
 		i2c-bus = <&i2c0>;
@@ -220,7 +245,7 @@
 		reg = <1>;
 
 		phy-mode = "2500base-x";
-		phy-handle = <&phy_wan>;
+		mii-mux-handle = <&wan_coord>;
 		openwrt,netdev-name = "wan";
 	};
 
@@ -257,6 +282,13 @@
 		 */
 
 		phy-mode = "2500base-x";
+
+		mdi {
+			connector-0 {
+				media = "BaseT";
+				pairs = <4>;
+			};
+		};
 	};
 
 	switch: switch@1f {

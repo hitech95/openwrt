@@ -1,0 +1,27 @@
+#!/bin/sh
+# Board-specific MII mux policy defaults; the mii-muxd daemon stays generic.
+
+. /lib/functions.sh
+
+[ -f /etc/config/mii_mux ] || exit 0
+[ -n "$(uci -q show mii_mux | grep '=mux$')" ] && exit 0
+
+add_mux() {
+	local s
+	s=$(uci add mii_mux mux)
+	uci set mii_mux.$s.device="$1"
+	uci set mii_mux.$s.netdev="$2"
+	uci set mii_mux.$s.mode="$3"
+}
+
+case "$(board_name)" in
+tplink,vx830v)
+	add_mux wan-coordinator wan auto
+	;;
+*)
+	exit 0
+	;;
+esac
+
+uci commit mii_mux
+exit 0
