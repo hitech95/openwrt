@@ -1,0 +1,29 @@
+#!/bin/sh
+# Board-specific MII mux policy defaults; the mii-muxd daemon stays generic.
+
+. /lib/functions.sh
+
+[ -f /etc/config/mii_mux ] || exit 0
+[ -n "$(uci -q show mii_mux | grep '=mux$')" ] && exit 0
+
+add_mux() {
+	local s
+	s=$(uci add mii_mux mux)
+	uci set mii_mux.$s.device="$1"
+	uci set mii_mux.$s.netdev="$2"
+	uci set mii_mux.$s.mode="$3"
+	[ -n "$4" ] && uci add_list mii_mux.$s.port_led="$4"
+}
+
+case "$(board_name)" in
+zyxel,ex5601-t0-stock|\
+zyxel,ex5601-t0-ubootmod)
+	add_mux wan-mux wan auto 0:green:sfp
+	;;
+*)
+	exit 0
+	;;
+esac
+
+uci commit mii_mux
+exit 0

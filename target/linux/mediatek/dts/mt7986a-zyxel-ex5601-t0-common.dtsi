@@ -205,7 +205,7 @@
 		reg = <1>;
 		label = "wan";
 		phy-mode = "2500base-x";
-		phy = <&phy6>;
+		mii-mux-handle = <&wan_mux>;
 
 		nvmem-cells = <&macaddr_factory_24 0>;
 		nvmem-cell-names = "mac-address";
@@ -234,6 +234,7 @@
 			};
 		};
 
+		/* MaxLinear GPY211C */
 		phy6: phy@6 {
 			compatible = "ethernet-phy-ieee802.3-c45";
 			reg = <6>;
@@ -470,4 +471,57 @@
 
 &usb_phy {
 	status = "okay";
+};
+
+&i2c0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c_pins>;
+	status = "okay";
+};
+
+&pio {
+	i2c_pins: i2c-pins {
+		mux {
+			function = "i2c";
+			groups = "i2c";
+		};
+	};
+};
+
+/ {
+	/* GPIO 10 selects the WAN GMAC route: low = SFP cage, high = GPY211C */
+	wan_route: mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		mux-gpios = <&pio 10 GPIO_ACTIVE_HIGH>;
+	};
+
+	wan_mux: wan-mux {
+		compatible = "openwrt,mii-mux-controlled";
+		mux-controls = <&wan_route>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			takes-precedence;
+			sfp = <&sfp_wan>;
+		};
+
+		port@1 {
+			reg = <1>;
+			phy-handle = <&phy6>;
+			phy-mode = "2500base-x";
+		};
+	};
+
+	sfp_wan: sfp@0 {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c0>;
+		los-gpios = <&pio 23 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&pio 57 GPIO_ACTIVE_LOW>;
+		tx-disable-gpios = <&pio 26 GPIO_ACTIVE_HIGH>;
+		/* tx-fault-gpios = <&pio 28 GPIO_ACTIVE_HIGH>; */
+		maximum-power-milliwatt = <3000>;
+	};
 };
