@@ -155,6 +155,30 @@ mtk_dual_boot_flash_both_slots() {
 	nand_do_flash_file "$1" || nand_do_upgrade_failed
 }
 
+# Replace the second-stage U-Boot in the "uboot" volume of the slot being
+# upgraded, which the stock first stage loads along with "kernel".
+tplink_vx830v_write_uboot() {
+	local tar_file="$1"
+	local board_dir="$(tar tf "$tar_file" | grep -m 1 '^sysupgrade-.*/$')"
+	board_dir="${board_dir%/}"
+
+	local uboot_length=$( (tar xOf "$tar_file" "$board_dir/uboot" | wc -c) 2> /dev/null)
+	[ "${uboot_length:-0}" -gt 0 ] || return 0
+
+	local ubidev="$(nand_find_ubi "$CI_UBIPART")"
+	[ -n "$ubidev" ] || return 1
+
+	# rootfs_data takes all free space, it is recreated by nand_do_upgrade
+	[ -n "$(nand_find_volume $ubidev rootfs_data)" ] &&
+		ubirmvol /dev/$ubidev -N rootfs_data
+	[ -n "$(nand_find_volume $ubidev uboot)" ] &&
+		{ ubirmvol /dev/$ubidev -N uboot || return 1; }
+	ubimkvol /dev/$ubidev -N uboot -s $uboot_length || return 1
+
+	tar xOf "$tar_file" "$board_dir/uboot" | \
+		ubiupdatevol /dev/$(nand_find_volume $ubidev uboot) -s $uboot_length -
+}
+
 platform_do_upgrade() {
 	local board=$(board_name)
 
@@ -358,6 +382,29 @@ platform_do_upgrade() {
 	tplink,ex820v|\
 	tplink,re6000xd)
 		CI_UBIPART="ubi0"
+		nand_do_upgrade "$1"
+		;;
+	tplink,vx830v)
+		active_part="$(/usr/sbin/fw_printenv -n tp_boot_idx 2>/dev/null)"
+		# Some boards ship without tp_boot_idx, and the stock loader then
+		# boots ubi0: flash slot 1 and make the loader boot it.
+		if [ -z "$active_part" ]; then
+			v "tp_boot_idx not set, using slot 1"
+			/usr/sbin/fw_setenv tp_boot_idx 1 || nand_do_upgrade_failed
+			active_part=1
+		fi
+		case "$active_part" in
+		0|1)
+			CI_UBIPART="ubi$active_part"
+			[ -z "$(find_mtd_index $CI_UBIPART)" ] &&
+				CI_UBIPART="ubi"
+			;;
+		*)
+			v "Invalid boot_idx found ($active_part), rebooting..."
+			nand_do_upgrade_failed
+			;;
+		esac
+		tplink_vx830v_write_uboot "$1" || nand_do_upgrade_failed
 		nand_do_upgrade "$1"
 		;;
 	ltc,vl7m19k)
